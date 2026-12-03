@@ -187,6 +187,18 @@ make deb             # 產出 ../jt-pve-storage-dellemc_<version>_all.deb
 
 ## 設定
 
+**Proxmox VE 9.3 以上也可以從網頁介面設定。** 在「資料中心 → 儲存 → 新增」裡會看到
+Dell PowerStore、Dell PowerVault ME、Dell Unity XT 與 Dell PowerFlex，對話框中每個選項
+都有標籤，調校用的選項放在「進階」。既有的 storage 也用同一個對話框開啟。使用時要注意兩件事：
+
+- 預設只勾選**磁碟映像**，和 PVE 自己的共享區塊儲存（RBD、LVM）一樣。若要在這裡放容器，
+  請一併勾選**容器**；下面的範例寫 `--content images,rootdir` 就是這個原因。
+- `dell-portal` 與 `dell-name-prefix` 在建立 storage 時就固定下來，所以按「新增」之前，
+  請先把 ME 兩個控制器的位址都填上，並決定好前置字串。
+
+更早的 PVE 版本沒有第三方 storage type 的對話框；請照下面的方式使用 `pvesm`，
+所有支援的版本都適用。
+
 ### PowerStore
 
 ```bash

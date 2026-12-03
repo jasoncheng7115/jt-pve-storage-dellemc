@@ -293,6 +293,22 @@ make deb             # produces ../jt-pve-storage-dellemc_<version>_all.deb
 
 ## Configuration
 
+**On Proxmox VE 9.3 or later the Web UI can do this too.** Datacenter →
+Storage → Add lists Dell PowerStore, Dell PowerVault ME, Dell Unity XT and
+Dell PowerFlex, and the dialog shows every option with a label, the tuning
+options under Advanced. An existing storage opens in the same dialog. Two
+things to know when using it:
+
+- Only **Disk image** is ticked by default, as for PVE's own shared block
+  storage (RBD, LVM). Tick **Container** as well if containers should live
+  here; the examples below pass `--content images,rootdir` for that reason.
+- `dell-portal` and `dell-name-prefix` are fixed when the storage is
+  created, so list both ME controller addresses, and choose the prefix,
+  before clicking Add.
+
+Earlier PVE versions have no dialog for third-party storage types; use
+`pvesm` as below, which works on every supported version.
+
 ### PowerStore
 
 ```bash
