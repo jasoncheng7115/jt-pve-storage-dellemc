@@ -783,6 +783,11 @@
         <span class="lang-zh"><strong>Proxmox VE 9.3 以上也可以從網頁介面設定。</strong>在「資料中心 &rarr; 儲存 &rarr; 新增」裡會看到 Dell PowerStore、Dell PowerVault ME、Dell Unity XT 與 Dell PowerFlex，對話框中每個選項都有標籤，調校用的選項放在「進階」；既有的 storage 也用同一個對話框開啟。預設只勾選<em>磁碟映像</em>，和 PVE 自己的共享區塊儲存一樣 &mdash; 若要在這裡放容器，請一併勾選<em>容器</em>。<code>dell-portal</code> 與 <code>dell-name-prefix</code> 在建立時就固定下來。更早的 PVE 版本沒有第三方 type 的對話框；下面的 <code>pvesm</code> 指令在所有支援的版本都適用。</span>
     </div>
 
+    <div class="alert alert--danger">
+        <span class="lang-en"><strong>PVE 9.3: never wipe or build LVM on these LUNs from a SAN page.</strong> Datacenter &rarr; SAN (Add Shared LVM) and Node &rarr; Disks &rarr; SAN cannot tell that a LUN belongs to this plugin, and list a stopped guest&rsquo;s disk, or a running guest&rsquo;s disk on every other node, as unused. Wiping one destroys the disk on the array. See <a href="https://github.com/jasoncheng7115/jt-pve-storage-dellemc/blob/main/docs/TROUBLESHOOTING.md#pve-93-the-san-views-list-this-plugins-volumes-as-unused">TROUBLESHOOTING</a>.</span>
+        <span class="lang-zh"><strong>PVE 9.3：絕不要在 SAN 頁面對這些 LUN 抹除或建立 LVM。</strong>「資料中心 &rarr; SAN」（新增共用 LVM）和「節點 &rarr; 磁碟 &rarr; SAN」認不出 LUN 屬於本外掛，會把停機中客體的磁碟，以及執行中客體在其他每個節點上的磁碟，都列為未使用。抹除就會毀掉儲存伺服器上的磁碟。詳見 <a href="https://github.com/jasoncheng7115/jt-pve-storage-dellemc/blob/main/docs/TROUBLESHOOTING_zh-TW.md">TROUBLESHOOTING</a>。</span>
+    </div>
+
     <h3 class="subsection-title">PowerStore</h3>
     <pre><span class="cmd">pvesm</span> add dellpowerstore ps1 \
     <span class="flag">--dell-portal</span> 192.168.1.50 \

@@ -309,6 +309,13 @@ things to know when using it:
 Earlier PVE versions have no dialog for third-party storage types; use
 `pvesm` as below, which works on every supported version.
 
+> **PVE 9.3: never wipe or build LVM on these LUNs from a SAN page.**
+> Datacenter → SAN (Add Shared LVM) and Node → Disks → SAN cannot tell that
+> a LUN belongs to this plugin, and list a stopped guest's disk, or a running
+> guest's disk on every other node, as unused. Wiping one destroys the disk
+> on the array. See
+> [TROUBLESHOOTING](docs/TROUBLESHOOTING.md#pve-93-the-san-views-list-this-plugins-volumes-as-unused).
+
 ### PowerStore
 
 ```bash

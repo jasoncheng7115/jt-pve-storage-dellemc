@@ -355,11 +355,17 @@ the poll runs in a forked child. Send that along with the version
 The mitigation that works regardless is a dedicated account with a short
 session timeout — see `docs/CONFIGURATION.md`.
 
-## PVE 9.3: Node > SAN lists this plugin's volumes as unused
+## PVE 9.3: the SAN views list this plugin's volumes as unused
 
-Proxmox VE 9.3 added a SAN view per node, which lists every SAN LUN the node
-sees and can **wipe** one or **create a volume group** on it. Do not do
-either to a volume of this plugin. Both destroy the guest disk on the array.
+Proxmox VE 9.3 added two SAN views that can destroy a LUN:
+
+- **Datacenter → SAN**, whose **Add Shared LVM** wizard wipes the LUN it is
+  given and builds a volume group on it.
+- **Node → Disks → SAN**, which lists every SAN LUN the node sees and can
+  **wipe** one or **create a volume group** on it.
+
+Do not do any of these to a volume of this plugin. Each destroys the guest
+disk on the array. Both views decide "in use" the same way, below.
 
 The view decides whether a LUN is in use from PVE's own storages: an LVM
 volume group, an iSCSI target, an NVMe over Fabrics subsystem, an LVM base
@@ -374,11 +380,25 @@ them first. Measured by running PVE 9.3's own LUN scan against
 another vendor's third-party plugin, whose LUNs are attached in the same way
 as these.
 
-Before acting on a LUN in that view, look it up on the array. A volume this
+Before acting on a LUN in either view, look it up on the array. A volume this
 plugin created carries the storage's name prefix (`pve-<storeid>-` unless
 `dell-name-prefix` says otherwise). A LUN whose vendor is Dell, on a node
 with a storage of this plugin, should be assumed to be one of them until the
 array says otherwise.
+
+Datacenter → SAN also manages multipath for PVE's own SAN storage. That part
+coexists with this plugin: PVE only ever adds WWIDs to
+`/etc/multipath/wwids` and never removes one this plugin claimed, and its
+drop-ins are its own files under `/etc/multipath/conf.d/`. Read from PVE
+9.3.1's source.
+
+One setting there does override this plugin: a multipath entry for a WWID
+can set **No Path Retry**, and `queue` is an accepted value. A per-WWID entry
+takes precedence over this plugin's `devices` section, so that LUN goes back
+to queueing I/O forever when every path is down, and the guest on it hangs
+instead of getting an error. Do not add entries for this plugin's LUNs. The
+plugin's own teardown is not affected: before it removes a map it turns
+queueing off for that map at runtime, whatever the configuration says.
 
 ## Collecting information for a bug report
 

@@ -199,6 +199,12 @@ Dell PowerStore、Dell PowerVault ME、Dell Unity XT 與 Dell PowerFlex，對話
 更早的 PVE 版本沒有第三方 storage type 的對話框；請照下面的方式使用 `pvesm`，
 所有支援的版本都適用。
 
+> **PVE 9.3：絕不要在 SAN 頁面對這些 LUN 抹除或建立 LVM。**
+> 「資料中心 → SAN」（新增共用 LVM）和「節點 → 磁碟 → SAN」認不出 LUN 屬於本外掛，
+> 會把停機中客體的磁碟，以及執行中客體在其他每個節點上的磁碟，都列為未使用。
+> 抹除就會毀掉儲存伺服器上的磁碟。詳見
+> [TROUBLESHOOTING](docs/TROUBLESHOOTING_zh-TW.md#pve-93san-頁面把這個外掛的磁碟區列為未使用)。
+
 ### PowerStore
 
 ```bash

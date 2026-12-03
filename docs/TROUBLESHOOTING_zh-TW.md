@@ -267,11 +267,17 @@ watch -n1 'ps -eo pid,ppid,etimes,cmd | grep [p]vestatd'
 無論如何都有效的緩解方式，是建立一個連線逾時很短的專用帳號 —— 見
 `docs/CONFIGURATION_zh-TW.md`。
 
-## PVE 9.3：節點 > SAN 把這個外掛的磁碟區列為未使用
+## PVE 9.3：SAN 頁面把這個外掛的磁碟區列為未使用
 
-Proxmox VE 9.3 在每個節點新增了 SAN 檢視，列出節點看得到的所有 SAN LUN，並可以**抹除**
-（Wipe）其中一個，或在上面**建立 Volume Group**。不要對這個外掛的磁碟區做這兩件事，兩者
-都會毀掉儲存伺服器上的客體磁碟。
+Proxmox VE 9.3 新增了兩個能毀掉 LUN 的 SAN 頁面：
+
+- **資料中心 → SAN**，其中的**新增共用 LVM**（Add Shared LVM）精靈會抹除選定的 LUN，
+  再在上面建立 Volume Group。
+- **節點 → 磁碟 → SAN**，列出節點看得到的所有 SAN LUN，並可以**抹除**（Wipe）其中一個，
+  或在上面**建立 Volume Group**。
+
+不要對這個外掛的磁碟區做這些事，每一項都會毀掉儲存伺服器上的客體磁碟。兩個頁面判斷
+「使用中」的方式相同，說明如下。
 
 這個檢視判斷 LUN 是否使用中，依據的是 PVE 自己的儲存：LVM Volume Group、iSCSI target、
 NVMe over Fabrics subsystem、LVM base 磁碟區。它沒有辦法詢問第三方外掛，所以這個外掛的磁碟區
@@ -281,9 +287,19 @@ NVMe over Fabrics subsystem、LVM base 磁碟區。它沒有辦法詢問第三�
 允許抹除這些磁碟區，LUN 上有分割區也擋不住，抹除時會先清掉分割區。這是用 PVE 9.3 自己的
 LUN 掃描，對另一家廠商的第三方外掛實測的結果，它的 LUN 連接方式和這裡相同。
 
-在那個檢視裡動任何 LUN 之前，先到儲存伺服器上查。這個外掛建立的磁碟區帶有該儲存的名稱前置字串
+在這兩個頁面動任何 LUN 之前，先到儲存伺服器上查。這個外掛建立的磁碟區帶有該儲存的名稱前置字串
 （除非 `dell-name-prefix` 另有設定，否則是 `pve-<storeid>-`）。在有這個外掛儲存的節點上，
 廠商是 Dell 的 LUN，在儲存伺服器確認之前都應該當作是它的磁碟區。
+
+資料中心 → SAN 也負責管理 PVE 自己 SAN 儲存的 multipath。這部分和本外掛可以共存：PVE
+只會把 WWID 加進 `/etc/multipath/wwids`，從不刪除本外掛認領的 WWID，它的 drop-in 也是
+`/etc/multipath/conf.d/` 底下它自己的檔案。以上是讀 PVE 9.3.1 原始碼得到的。
+
+不過那裡有一項設定會蓋過本外掛：針對單一 WWID 的 multipath 項目可以設定 **No Path Retry**，
+而且接受 `queue` 這個值。單一 WWID 的項目優先於本外掛的 `devices` 區段，所以那顆 LUN
+在所有路徑都斷掉時，會回到無限期排隊 I/O，上面的客體會卡住而不是收到錯誤。不要為本外掛的
+LUN 新增項目。本外掛自己的拆除流程不受影響：移除 map 之前，它會在執行期間對那個 map
+關閉排隊，不管設定檔怎麼寫。
 
 ## 回報問題時要收集的資訊
 
