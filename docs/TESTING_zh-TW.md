@@ -187,6 +187,9 @@ ME4 上，journal 會記錄它最後採用了哪一種順序。**第一次上實
 | `show pools`、`show maps`、`show ports`、`show snapshots` 的欄位名稱 | 容量、對應關係、portal |
 | SCSI vendor 與 product 字串（`DellEMC` / `ME[45]…`） | `DellPowerVaultPlugin` |
 | WWN 轉 WWID | `wwn_to_wwid` |
+| `show volumes pattern <name>` 沒有符合項目時的回應：是空的 `volumes` 清單，還是根本沒有 `volumes` 這個鍵。在確認之前，沒有 `volumes` 鍵的回應會被當成「不存在」，而刪除會把這個結果回報成已完成 | `volume_get_by_name` |
+| `show ports` 是否把 iSCSI 位址包在 `port-details`／`iscsi-port` 子物件裡；HPE 的 MSA 2070 手冊對同一平台就是這樣寫的。如果是，iSCSI storage 會找不到任何 portal。ME 上只跑過 FC | `iscsi_portals` |
+| 回傳碼 -1000 到 -1999；HPE 的 MSA 2070 手冊說這代表「完成但有警告」。本外掛把 0 和 1 以外的回傳碼都當成失敗 | `_status_ok` |
 
 在儲存伺服器上用一個指令就能確認語法：
 
@@ -241,7 +244,11 @@ help create host
 
 以下每一個 URI、請求內容與欄位名稱，都是從 `github.com/dell/gounity` 讀出來的
 —— 那是 Dell 的 CSI driver 實際用來打 Unity 的客戶端 —— 而不是文件敘述。兩者
-不一致時，以程式碼為準。**沒有任何一項在 Unity 儲存伺服器上執行過。**
+不一致時，以程式碼為準。**沒有任何一項在 Unity 儲存伺服器上執行過。** 目前只連上過一台：一台 Unity 480XT
+（issue #13）對登入回了一個導向 CAS 登入頁的 302，外掛當時拒絕跟隨。0.8.36 改在
+`/api/types/loginSessionInfo` 登入，並在同一個位址上跟隨這個登入流程。**未驗證：** 登入現在
+是否能在儲存伺服器上完成，以及同一版新增的 `POST /api/types/loginSessionInfo/action/logout`
+是否真的結束工作階段。登入之後的步驟都還沒跑過。
 
 | 欄位 | 讀來做什麼 | 狀態 |
 |---|---|---|

@@ -31,8 +31,10 @@ BEGIN {
     my $tmp = File::Temp::tempdir(CLEANUP => 1);
     mkdir "$tmp/lib";
     mkdir "$tmp/run";
+    mkdir "$tmp/priv";
     $ENV{PVE_DELLEMC_STATE_DIR} = "$tmp/lib";
     $ENV{PVE_DELLEMC_RUN_DIR}   = "$tmp/run";
+    $ENV{PVE_DELLEMC_PRIV_DIR}  = "$tmp/priv";
 }
 
 use PVE::Storage::Custom::DellPowerStorePlugin;

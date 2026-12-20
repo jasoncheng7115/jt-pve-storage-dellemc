@@ -10,6 +10,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 use HTTP::Response;
 use HTTP::Headers;
@@ -976,7 +992,9 @@ SKIP: {
         $hits{$path}++;
         my $h = HTTP::Headers->new('Client-Warning' => 'Internal response',
                                    'Content-Type' => 'application/json');
-        return HTTP::Response->new(500, undef, $h, '{}');
+        # What LWP itself answers when the TCP connection cannot be made.
+        return HTTP::Response->new(500, "Can't connect to 10.0.0.7:443"
+            . " (Connection refused)", $h, '{}');
     });
 
     my $api = $API->new(portal => '10.0.0.7,10.0.0.8', username => 'admin',

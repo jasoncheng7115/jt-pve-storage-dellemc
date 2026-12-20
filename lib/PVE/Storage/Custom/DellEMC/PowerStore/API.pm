@@ -418,7 +418,8 @@ sub _space_metrics {
     my $rows = eval {
         $self->post('/metrics/generate',
             { entity => $entity, entity_id => $entity_id,
-              interval => 'Five_Mins' }, %opts);
+              interval => 'Five_Mins' }, %opts,
+            once => 0);   # a read, whatever its method
     };
 
     return $self->_newest_metric($rows);
@@ -782,9 +783,12 @@ sub wwn_to_wwid {
     my $naa = lc($wwn);
     $naa =~ s/^naa\.//;
     $naa =~ s/^0x//;
-    $naa =~ s/[^0-9a-f]//g;
+    # Separators only. Deleting every non-hex character turned anything
+    # that happened to contain hex digits - 'serial:00c0ff...' - into a WWID,
+    # and a WWID is what this plugin flushes, removes and claims devices by.
+    $naa =~ s/[\s:.\-]//g;
 
-    return undef unless length($naa) >= 16;
+    return undef unless $naa =~ /^[0-9a-f]{16,}\z/;
 
     return '3' . $naa;
 }

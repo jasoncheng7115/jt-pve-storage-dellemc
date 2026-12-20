@@ -16,6 +16,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 
 BEGIN {
@@ -387,6 +403,114 @@ is_deeply(names_on_array(), ['pve-me5-300-d0'], 'leaving only the disk');
     ok(!$name, 'a host whose ownership cannot be established is not used');
     like($err, qr/cannot read it back|belongs to another node/,
         '... and the operator is told what to look at');
+}
+
+# ---------------------------------------------------------------------------
+# Two RAM snapshots whose names shorten alike share one array name
+#
+# 32 bytes leave a snapshot name about 17 characters here, so
+# 'before-upgrade-to-version-8-1' and '...-8-2' both land on
+# 'pve-me5-100-st-before-upgrade-to'. alloc_image used to reclaim an existing
+# state volume as a failed attempt's leftover - which, here, is the FIRST
+# snapshot's RAM. A rollback to it would then resume the guest from the
+# second snapshot's memory over the first snapshot's disks.
+# ---------------------------------------------------------------------------
+
+{
+    # PVE writes to a dictated volume as soon as alloc_image returns, so the
+    # plugin waits for its device; there is none behind this fake.
+    local *PVE::Storage::Custom::DellEMC::Common::BlockBase::wait_for_multipath_device
+        = sub { '/dev/mapper/fake' };
+
+    reset_array();
+    my $first  = 'vm-100-state-before-upgrade-to-version-8-1';
+    my $second = 'vm-100-state-before-upgrade-to-version-8-2';
+    my $array  = $N->pve_volname_to_array($store, $first);
+    is($N->pve_volname_to_array($store, $second), $array,
+        'the two RAM-state names shorten to one array name on this family');
+
+    $P->alloc_image($store, $scfg, 100, 'raw', $first, 1024);
+    my $ctime = $OBJ{$array}{ctime};
+    ok($OBJ{$array}, "the first snapshot's RAM state is on the array");
+
+    my $ok = eval { $P->alloc_image($store, $scfg, 100, 'raw', $second, 1024); 1 };
+    my $err = $@;
+    ok(!$ok, 'the second snapshot is refused rather than given the same volume');
+    like($err, qr/ANOTHER snapshot/, 'and the refusal says why');
+    ok($OBJ{$array} && $OBJ{$array}{ctime} == $ctime,
+        "and the first snapshot's RAM state is still there, untouched");
+
+    # A cloud-init leftover has one owner by construction and is still
+    # reclaimed, which is what the reclaim was for.
+    $P->alloc_image($store, $scfg, 100, 'raw', 'vm-100-cloudinit', 1024);
+    my $ci = $N->pve_volname_to_array($store, 'vm-100-cloudinit');
+    my $ci_ctime = $OBJ{$ci}{ctime};
+    my $again = eval { $P->alloc_image($store, $scfg, 100, 'raw', 'vm-100-cloudinit', 1024) };
+    is($again, 'vm-100-cloudinit', 'a leftover cloud-init volume is still reclaimed')
+        or diag($@);
+    ok($OBJ{$ci} && $OBJ{$ci}{ctime} != $ci_ctime, 'and recreated');
+}
+
+# ---------------------------------------------------------------------------
+# A new disk reaches every node, not only the one that created it
+#
+# 'show maps' has no host column, so "is this mapped to node X" also looks
+# for this node's initiator ids among the rows. Added for every host asked
+# about, a volume mapped here read as mapped to every other node too, and
+# _map_to_all_hosts skipped them all: a migrated guest found no disk.
+# ---------------------------------------------------------------------------
+
+{
+    no warnings 'redefine';
+    local *Test::MeApi::host_list = sub {
+        return [{ name => 'pve-pve-node1' }, { name => 'pve-pve-node2' }];
+    };
+    local *Test::MeApi::host_name = sub { $_[1]{name} };
+    # The array reports a host mapping as one row per member initiator.
+    local *Test::MeApi::volume_map = sub {
+        my ($self, $name, $host) = @_;
+        $OBJ{$name}{mapped}{$host} = 1;
+        $OBJ{$name}{mapped}{'iqn.node1'} = 1 if $host eq 'pve-pve-node1';
+        return 1;
+    };
+    local *PVE::Storage::Custom::DellPowerVaultPlugin::_host_name = sub { 'pve-pve-node1' };
+    local *PVE::Storage::Custom::DellPowerVaultPlugin::_initiator_ids = sub { ['iqn.node1'] };
+
+    reset_array();
+    $P->alloc_image($store, $scfg, 700, 'raw', undef, 1024);
+    my $vol = $N->pve_volname_to_array($store, 'vm-700-disk-0');
+    ok($OBJ{$vol}{mapped}{'pve-pve-node1'}, 'the new disk is mapped to this node');
+    ok($OBJ{$vol}{mapped}{'pve-pve-node2'},
+        'and to the other node, which this node\'s initiators say nothing about');
+}
+
+# ---------------------------------------------------------------------------
+# A name taken between the check and the create moves to the next id
+#
+# PVE allocates in parallel across the cluster. The check said disk0 was
+# free; by the time the create arrived another node had it. The plugin knew
+# that only from the refusal's wording - 'already exists', 'duplicate' - and
+# an ME says neither, so the allocation died instead of taking disk1.
+# ---------------------------------------------------------------------------
+
+{
+    no warnings 'redefine';
+    my $real = \&Test::MeApi::volume_create;
+    my $raced = 0;
+    local *Test::MeApi::volume_create = sub {
+        my ($self, $name, @rest) = @_;
+        if ($name eq 'pve-me5-800-d0' && !$raced++) {
+            $OBJ{$name} = { size => 1024, mapped => {}, ctime => $CLOCK++ };
+            die "The specified name is in use. (-10236)\n";
+        }
+        return $real->($self, $name, @rest);
+    };
+
+    reset_array();
+    my $got = eval { $P->alloc_image($store, $scfg, 800, 'raw', undef, 1024) };
+    is($got, 'vm-800-disk-1',
+        'a create refused in words the plugin does not know moves to the next'
+      . ' id once the array reports the name taken') or diag($@);
 }
 
 done_testing();

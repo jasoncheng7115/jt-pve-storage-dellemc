@@ -144,9 +144,21 @@ pvesm add dellunity u480 \
   `qm rollback` — whether the array holds a snapshot named
   `<volume>.pve-snap-pve.rollback*` (proof that `copyName` works; an
   array-named snapshot there instead must be reported at once).
-- **A 302 in an error message is an authorization failure**, not a redirect:
-  the `X-EMC-REST-CLIENT` header did not arrive. Look for a proxy between
-  the node and the array.
+- **The login may go through the array's CAS sign-in.** Since 0.8.36 the
+  plugin logs in at `/api/types/loginSessionInfo` and follows the sign-in's
+  redirects, on the same address and port only, for at most five steps. A
+  302 in an error message *after* that is an authorization failure: the
+  session was refused, or the `X-EMC-REST-CLIENT` header did not arrive.
+  Look for a proxy between the node and the array. If the login still
+  fails, this answers what the array does, without the plugin:
+
+  ```bash
+  curl -sk -o /dev/null -D - -u '<user>' -H 'X-EMC-REST-CLIENT: true' \
+      https://<mgmt-ip>/api/types/loginSessionInfo
+  ```
+
+  Paste the status line and the `Location` header (without the query
+  after `?`) into the report.
 
 ### The array may already have a host object for this node
 

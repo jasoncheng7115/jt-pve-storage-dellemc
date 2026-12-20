@@ -12,6 +12,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 use HTTP::Response;
 use HTTP::Headers;
@@ -428,6 +444,8 @@ is($API->wwn_to_wwid('600c0ff000123456'), '3600c0ff000123456', 'short WWN still 
 is($API->wwn_to_wwid('naa.600C0FF0001234560000000000000001'),
     '3600c0ff0001234560000000000000001', 'naa. form and case');
 is($API->wwn_to_wwid('nonsense'), undef, 'an unusable WWN yields nothing');
+is($API->wwn_to_wwid('serial:600c0ff0001234560000000000000001'), undef,
+    'a value carrying anything but hex and separators is not a WWID - the hex in it is not the device');
 is($API->wwn_to_wwid(undef), undef, 'undef WWN');
 
 {
@@ -903,6 +921,9 @@ SKIP: {
                   'ip-address' => '10.0.0.13', status => 'Not Present' },
                 { media => 'iSCSI', 'target-id' => 'iqn.1988-11.com.dell:01.me5',
                   'ip-address' => '0.0.0.0', status => 'Up' },
+                # A display placeholder where an address would be.
+                { media => 'iSCSI', 'target-id' => 'iqn.1988-11.com.dell:01.me5',
+                  'ip-address' => 'N/A', status => 'Up' },
                 { media => 'FC(P)', 'target-id' => '207000c0ff1a2b3c',
                   status => 'Up' },
                 { media => 'SAS', 'target-id' => '500c0ff1a2b3c000', status => 'Up' },
@@ -1355,8 +1376,22 @@ sub fixture {
         return reply(ok_status());
     });
 
+    no warnings 'redefine';
+    my %on_host = ('pve-pve-node1' => ['iqn.test']);
+    local *PVE::Storage::Custom::DellEMC::PowerVault::API::host_get_by_name =
+        sub { my ($self, $n) = @_; return $on_host{$n} ? { name => $n } : undef };
+    local *PVE::Storage::Custom::DellEMC::PowerVault::API::host_has_initiator =
+        sub { my ($self, $h, $i) = @_; return scalar grep { $_ eq $i } @{ $on_host{$h->{name}} } };
+
     ok(eval { $api->host_add_initiators('pve-pve-node1', ['iqn.test']); 1 },
         'an initiator that is already a member is not an error');
+
+    # The same word, about ANOTHER host. Read as success, this node would map
+    # volumes to a host that is not its own.
+    %on_host = ('pve-pve-node1' => []);
+    ok(!eval { $api->host_add_initiators('pve-pve-node1', ['iqn.test']); 1 },
+        'a refusal saying "already" is a failure unless the host, read back,'
+      . ' really carries the initiator - it may be on another host');
 
     my ($api2, $ua2) = make_api(handler => sub {
         my ($req, $path) = @_;
@@ -1502,6 +1537,43 @@ sub fixture {
     like($ua->last_request->uri->path,
         qr{/unmap/volume/initiator/pve-c1-node1\.%2A/pve-me5-100-d0$},
         'with the initiator in its own position');
+}
+
+# ---------------------------------------------------------------------------
+# A mapping to a bare initiator is unmapped as an initiator
+#
+# A row with no nickname is a mapping made to an initiator rather than to a
+# host, and the plugin reports it by its WWPN. Sending that with the host
+# suffix - '<wwpn>.*' - asks about a HOST named after the initiator, which
+# does not exist, so the mapping could never be removed (rule 37).
+# ---------------------------------------------------------------------------
+
+{
+    my ($api, $ua) = make_api(handler => sub {
+        my ($req, $path) = @_;
+        return reply({ %{ ok_status() }, 'volume-view-mappings' => [
+            { nickname => '', lun => 4, access => 'read-write',
+              identifier => '21000024ff31e9fc' },
+            { nickname => 'pve-c1-node1', lun => 1, access => 'read-write',
+              identifier => 'iqn.1993-08.org.debian:01:node1' },
+        ]}) if $path =~ m{/show/maps};
+        return reply(ok_status());
+    });
+
+    my %kind = map { $_->{host} => $_->{initiator} }
+        @{ $api->volume_mappings('pve-me5-100-d0') };
+    is($kind{'21000024ff31e9fc'}, 1, 'a row with no nickname is an initiator mapping');
+    is($kind{'pve-c1-node1'}, 0, 'and a row with one is a host mapping');
+
+    $api->volume_unmap('pve-me5-100-d0', '21000024ff31e9fc', initiator => 1);
+    like($ua->last_request->uri->path,
+        qr{/unmap/volume/initiator/21000024ff31e9fc/pve-me5-100-d0$},
+        'an initiator is unmapped by its id, with no host suffix');
+
+    $api->volume_unmap('pve-me5-100-d0', 'pve-c1-node1');
+    like($ua->last_request->uri->path,
+        qr{/unmap/volume/initiator/pve-c1-node1\.%2A/pve-me5-100-d0$},
+        'and a host still with one');
 }
 
 done_testing();

@@ -453,6 +453,13 @@ sub _portals_all_dead {
 
 sub _note_response { return }
 
+# Which status codes mean "the session went away, log in again". A family
+# whose array says it differently (Unity also answers 302) widens this.
+sub _session_lost {
+    my ($self, $code) = @_;
+    return $code == 401 ? 1 : 0;
+}
+
 sub ensure_session {
     my ($self) = @_;
 
@@ -583,6 +590,19 @@ sub _request {
     my $last_error;
     my $rotations = 0;
 
+    # A request that changes something on the array is sent at most once
+    # after it has left this host. A 5xx or a read timeout does not say the
+    # command was refused: the array may have carried it out and failed to
+    # answer. Sent again, an additive 'expand volume size' grows the volume
+    # twice, a create collides with itself, a map takes a second LUN. POST is
+    # treated this way unless the caller says it only reads (a login, a
+    # query, a metrics request: 'once => 0'); a family whose changes travel
+    # as GET (the ME CLI) says so with 'once => 1'. Only a request that
+    # provably never reached the array - a connection that could not be
+    # made - may be repeated.
+    my $once = exists $opts{once} ? ($opts{once} ? 1 : 0)
+             : ($method eq 'POST' ? 1 : 0);
+
     for my $attempt (1 .. $attempts) {
         my $req;
 
@@ -652,12 +672,31 @@ sub _request {
 
         my $code = $resp->code;
 
-        # LWP answers a connection it could not make with an internal 500 and
-        # marks it 'Client-Warning: Internal response'. That is not the array
-        # speaking - the array was never reached - so with another address
-        # configured, this is the moment to use it, immediately and without
-        # the backoff.
-        if (($resp->header('Client-Warning') // '') eq 'Internal response') {
+        # LWP answers a connection it could not make, and a read that timed
+        # out, with an internal 500 marked 'Client-Warning: Internal
+        # response'. Neither is the array speaking, so with another address
+        # configured this is the moment to use it, immediately and without
+        # the backoff - for a read-only request. A change that may already
+        # have been carried out stops here instead.
+        my $internal = (($resp->header('Client-Warning') // '') eq 'Internal response') ? 1 : 0;
+
+        # LWP composes "Can't connect to <host>:<port> (<reason>)" itself, in
+        # English whatever the locale; only the reason in brackets is the
+        # system's. That prefix is the one internal response that proves the
+        # request was never sent. A read timeout is also an internal 500 and
+        # proves the opposite: the request went, and nobody knows what became
+        # of it.
+        my $never_sent = ($internal && ($resp->message // '') =~ /^Can't connect to /) ? 1 : 0;
+
+        if ($internal && $once && !$never_sent) {
+            $last_error = $self->translate_error($code,
+                $self->_response_bytes($resp) // '', undef);
+            $last_error .= " - the request was sent and not answered, so it"
+                . " is not repeated: it may have taken effect on the array";
+            last;
+        }
+
+        if ($internal) {
             # Once every address has answered with a connect failure inside
             # ONE request, the array is unreachable as a whole. The flag
             # stops the layers above - a login retry, a fallback login
@@ -701,10 +740,14 @@ sub _request {
         }
 
         # 401 means the session went away underneath us (idle expiry, array
-        # restart). Drop it and try once more with a fresh login.
-        if ($code == 401 && !$opts{no_auth} && $attempt < $attempts) {
-            $self->log_warn("session rejected, re-authenticating (attempt $attempt/$attempts)");
+        # restart). Drop it and try once more with a fresh login. Dropped
+        # even when no attempt is left - the health client has one - or
+        # every later poll would present the same refused session until
+        # session_ttl ran out.
+        if ($self->_session_lost($code) && !$opts{no_auth}) {
             $self->_clear_session();
+            last unless $attempt < $attempts;
+            $self->log_warn("session rejected, re-authenticating (attempt $attempt/$attempts)");
             $self->{_ua}->timeout($opts{timeout}) if $opts{timeout};
             next;
         }
@@ -712,9 +755,10 @@ sub _request {
         # 4xx other than 401/429 is a client error: retrying repeats it.
         last if $code >= 400 && $code < 500 && $code != 429;
 
-        # A POST that reached the array may have taken effect even though the
-        # response failed. Retrying could create a second volume, so do not.
-        last if $method eq 'POST' && $code >= 500;
+        # A change that reached the array may have taken effect even though
+        # the response failed. Retrying could create a second volume, so do
+        # not. See $once above.
+        last if $once && $code >= 500;
 
         if ($attempt < $attempts) {
             # A server-side failure may be one controller mid-failover; with
@@ -764,6 +808,10 @@ sub _decode_success {
     if ($@) {
         my $why = $@;
         chomp $why;
+        # decode_json names the Perl file and line it was called from. That
+        # belongs to this plugin, not to the array's answer, and in a task
+        # log it reads as a crash.
+        $why =~ s/ at \S+ line \d+\.?\z//;
         die $self->_msg("$method $endpoint returned a body that is not JSON:"
             . " $why\n  The first bytes of it were: "
             . $self->_body_excerpt($content)) . "\n";

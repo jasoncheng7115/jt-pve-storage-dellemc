@@ -12,7 +12,24 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
+use File::Path ();
 use File::Temp qw(tempdir);
 use POSIX ();
 
@@ -2393,6 +2410,26 @@ SKIP: {
     my $dev = Test::Plugin->path({ 'dell-portal' => '10.0.0.1' }, 'vm-100-disk-0', 't1');
     is($dev, '/dev/mapper/3600hot', 'an existing map is returned directly');
     is_deeply(\@claimed, [], '... with no claim, because path() runs often');
+}
+
+{
+    # Both writers into the cluster filesystem follow PVE_DELLEMC_PRIV_DIR,
+    # with nothing stubbed: /etc/pve is replicated to every node, and a test
+    # that reached either of them unredirected wrote into the real cluster.
+    my $priv = $ENV{PVE_DELLEMC_PRIV_DIR};
+    ok(defined $priv && length $priv && $priv !~ m{^/etc/pve},
+        'the suite runs with the cluster-filesystem directory redirected');
+    File::Path::make_path($priv);
+
+    Test::Plugin->_set_password('privst', 'pw');
+    ok(-f "$priv/privst.pw", '... the password file is written there');
+
+    Test::Plugin->_publish_resolved_host('privst', 'pve-node-x');
+    my @published = glob("$priv/dellemc-privst-host-*");
+    is(scalar(@published), 1, '... and so is the published host name');
+    is_deeply(Test::Plugin->_published_hosts('privst'), ['pve-node-x'],
+        '... and read back from the same place');
+    unlink "$priv/privst.pw", @published;
 }
 
 done_testing();

@@ -213,6 +213,9 @@ marked `NOT VERIFIED` in `PowerVault/API.pm`:
 | Field names of `show pools`, `show maps`, `show ports`, `show snapshots` | capacity, mappings, portals |
 | SCSI vendor and product strings (`DellEMC` / `ME[45]…`) | `DellPowerVaultPlugin` |
 | WWN to WWID conversion | `wwn_to_wwid` |
+| What `show volumes pattern <name>` answers when nothing matches: an empty `volumes` list, or no `volumes` key at all. Until this is known, an answer with no `volumes` key is read as "absent", which is what a delete reports as done | `volume_get_by_name` |
+| Whether `show ports` nests the iSCSI address inside a `port-details` / `iscsi-port` object, as HPE's MSA 2070 guide documents for the same platform. If it does, an iSCSI storage finds no portals. Only FC has run on an ME | `iscsi_portals` |
+| The return codes -1000 to -1999, which HPE's MSA 2070 guide documents as "completed with a warning". This plugin treats every code but 0 and 1 as a failure | `_status_ok` |
 
 Verify the grammar of any of these in one command:
 
@@ -277,7 +280,13 @@ absent.
 Every URI, request body and field name below is read from
 `github.com/dell/gounity` — the client Dell's CSI driver uses against Unity —
 rather than from documentation prose. Where the two disagreed, the code won.
-**None of it has been run against a Unity array.**
+**None of it has been run against a Unity array.** One array has been
+contacted: a Unity 480XT (issue #13) answered the login with a 302 to its CAS
+sign-in page, which the plugin then refused. 0.8.36 logs in at
+`/api/types/loginSessionInfo` and follows that sign-in on the same address.
+**NOT VERIFIED:** whether that login now completes on the array, and
+whether `POST /api/types/loginSessionInfo/action/logout` (added in the same
+release) ends the session. Nothing past the login has run.
 
 | Field | Read for | State |
 |---|---|---|

@@ -119,8 +119,18 @@ pvesm add dellunity u480 \
   一致、以及第一次 `qm rollback` 之後，儲存伺服器上是否有名為
   `<磁碟區>.pve-snap-pve.rollback*` 的快照（那是 `copyName` 生效的證明；
   如果出現的反而是儲存伺服器自取名稱的快照，請立刻回報）。
-- **錯誤訊息裡的 302 是授權失敗**，不是重新導向：代表 `X-EMC-REST-CLIENT`
-  標頭沒有送達。請檢查節點與儲存伺服器之間有沒有 proxy。
+- **登入可能會經過儲存伺服器的 CAS 登入頁。** 自 0.8.36 起，外掛在
+  `/api/types/loginSessionInfo` 登入，並跟隨登入流程的重新導向；只限同一個位址與連接埠，
+  最多五步。在這之後錯誤訊息裡若還有 302，就是授權失敗：工作階段被拒絕，或是
+  `X-EMC-REST-CLIENT` 標頭沒有送達。請檢查節點與儲存伺服器之間有沒有 proxy。如果登入
+  仍然失敗，下面這行可以在不經過外掛的情況下，看出儲存伺服器怎麼回應：
+
+  ```bash
+  curl -sk -o /dev/null -D - -u '<user>' -H 'X-EMC-REST-CLIENT: true' \
+      https://<mgmt-ip>/api/types/loginSessionInfo
+  ```
+
+  回報時請附上狀態列與 `Location` 標頭（`?` 之後的查詢字串請拿掉）。
 
 ### 儲存伺服器上可能原本就有屬於這台節點的 host 物件
 

@@ -23,6 +23,8 @@ use warnings;
 use JSON;
 use MIME::Base64 qw(encode_base64);
 use HTTP::Cookies;
+use HTTP::Request;
+use URI;
 
 use base qw(PVE::Storage::Custom::DellEMC::Common::REST);
 
@@ -107,22 +109,14 @@ sub _init_ua {
     my $ua = $self->SUPER::_init_ua();
     $ua->cookie_jar(HTTP::Cookies->new) if $ua->can('cookie_jar');
 
-    # Never follow a redirect on this API.
-    #
-    # Unity documents 302 as UNAUTHORIZED - "authorization error or timeout
-    # when the X-EMC-REST-CLIENT header field is missing or not set to true" -
-    # not as "the resource moved". LWP's default is to follow up to seven,
-    # which would fetch the array's web UI and hand back HTML; this client
-    # would then report "the body is not JSON" and the real cause, a header
-    # that did not arrive, would never be named.
-    #
-    # It is also the safer default on its own terms: every request here
-    # carries an Authorization header, and following a redirect is how that
-    # reaches a host nobody chose.
-    #
-    # Not done in the shared REST layer, where it would change behaviour for
-    # three families this cannot be tested against - but the same question is
-    # worth asking of them.
+    # LWP never follows a redirect on this client by itself. The one place a
+    # redirect is part of the protocol - the login, see _login - follows it
+    # by hand, on the same address only. Everywhere else a 302 means the
+    # session is gone (Dell's table: "authorization error or timeout"), and
+    # following it would fetch the array's web sign-in page and report "not
+    # JSON", naming the symptom instead of the cause. Every request carries
+    # an Authorization header, and LWP following a Location is also how that
+    # header reaches a host nobody chose.
     $ua->max_redirect(0) if $ua->can('max_redirect');
 
     return $ua;
@@ -135,24 +129,92 @@ sub _rest_client_headers {
     );
 }
 
+# How many redirects a login may take before it is given up. A CAS sign-in
+# is two: to /cas/login, and back to the service URL with a ticket.
+use constant LOGIN_MAX_REDIRECTS => 5;
+
+# The login is Dell's documented one: GET /api/types/loginSessionInfo with
+# HTTP Basic and 'X-EMC-REST-CLIENT: true' (Programmer's Guide, "Connecting
+# and authenticating"; the call gounity makes). Until 0.8.36 any GET was used,
+# /types/system/instances, and a Unity 480XT (issue #13) answered it with a
+# 302 to its CAS sign-in page - while this client refused every redirect.
+#
+# A Unity running CAS hands the login a redirect to /cas/login, which checks
+# the Basic credentials, sets the session cookie and redirects back to the
+# service URL. Every working Unity client follows that: gounity through Go's
+# http.Client, the Zabbix and EMCUnity scripts through python-requests - each
+# with a cookie jar. Here it is followed BY HAND, because two things LWP would
+# not check matter:
+#
+#   - the same scheme, host and port as the management address, or refuse.
+#     The request carries the password; a Location elsewhere is not followed.
+#   - a bound. A sign-in that keeps redirecting is refused after
+#     LOGIN_MAX_REDIRECTS rather than looping.
+#
+# NOT VERIFIED on an array: whether loginSessionInfo answers 200 at once or
+# goes through CAS first. Both end here; the second is what issue #13 saw.
 sub _login {
     my ($self) = @_;
 
     my $auth = encode_base64("$self->{username}:$self->{password}", '');
+    my %headers = (_rest_client_headers(), Authorization => "Basic $auth");
 
-    # Any authenticated GET yields the token. This one is cheap, and its
-    # answer is worth having in a log when a first run does not work.
-    my $resp = $self->_request('GET', '/types/system/instances', undef,
-        no_auth => 1,
-        raw     => 1,
-        query   => { fields => 'name,model,serialNumber', compact => 'true' },
-        headers => {
-            _rest_client_headers(),
-            Authorization => "Basic $auth",
-        },
+    my $resp = $self->_request('GET', '/types/loginSessionInfo', undef,
+        no_auth      => 1,
+        raw          => 1,
+        allow_status => [301, 302, 303, 307],
+        headers      => \%headers,
     );
 
     my $token = $resp->header('EMC-CSRF-TOKEN');
+    my $here  = URI->new($self->_build_url('/types/loginSessionInfo'));
+    my $hops  = 0;
+
+    while ($resp->code =~ /^30[1237]\z/) {
+        my $location = $resp->header('Location');
+        die $self->_msg("the login was redirected with no Location header"
+            . " (HTTP " . $resp->code . ")") . "\n"
+            unless defined $location && length $location;
+
+        my $base = ($resp->request && $resp->request->uri) || $here;
+        my $next = URI->new_abs($location, $base);
+
+        # Named without its query: a CAS service ticket travels there.
+        my $where = eval { lc($next->scheme) . '://' . $next->host_port
+                         . $next->path } // '(unparsable address)';
+
+        die $self->_msg("the login was redirected to $where, which is not"
+            . " the management address " . $here->host_port . ". It is not"
+            . " followed: the request carries the password. Check"
+            . " dell-portal, and for a proxy between this node and the"
+            . " array.") . "\n"
+            unless eval { lc($next->scheme) eq lc($here->scheme)
+                && lc($next->host) eq lc($here->host)
+                && $next->port == $here->port };
+
+        die $self->_msg("the login was still being redirected after "
+            . LOGIN_MAX_REDIRECTS . " steps (last: $where). The array's"
+            . " sign-in did not complete; check dell-username and"
+            . " dell-password, and that the account may use the REST API.")
+            . "\n"
+            if ++$hops > LOGIN_MAX_REDIRECTS;
+
+        my $req = HTTP::Request->new(GET => $next);
+        $req->header($_ => $headers{$_}) for keys %headers;
+        $resp = $self->{_ua}->request($req);
+
+        my $hop_token = $resp->header('EMC-CSRF-TOKEN');
+        $token = $hop_token if defined $hop_token && length $hop_token;
+    }
+
+    unless ($resp->is_success) {
+        my $code = $resp->code;
+        my $body = $self->_response_bytes($resp) // '';
+        my $parsed = eval { decode_json($body) };
+        my $err = $self->translate_error($code, $body, $parsed);
+        $err .= " - " . $self->error_hint($code) if $self->error_hint($code);
+        die $self->_msg("GET /types/loginSessionInfo failed: $err") . "\n";
+    }
 
     # A missing token breaks writes, not reads. Refusing to come up over it
     # would take the storage offline for something that only matters at the
@@ -162,6 +224,32 @@ sub _login {
         . " interface.") unless defined $token && length $token;
 
     return $self->_mark_session({ csrf => $token, basic => $auth });
+}
+
+# Give the session back. Dell documents POST
+# /api/types/loginSessionInfo/action/logout; until 0.8.36 this client had no
+# _logout at all, so every login's session lived out the array's idle timeout
+# - the same leak an ME4024 ran into its session ceiling with (lessons 75 and
+# 79). _release_request carries the cookie and the CSRF token explicitly;
+# without them the array would be asked to end a session it was never told
+# the name of. NOT VERIFIED on an array.
+sub _logout {
+    my ($self) = @_;
+
+    return unless $self->_session_to_release;
+
+    $self->_release_request('POST', '/types/loginSessionInfo/action/logout', {});
+
+    return;
+}
+
+# After the login, a 302 is the array saying the session is gone - Dell's
+# table gives it as "authorization error or timeout" - so it is answered the
+# way a 401 is: drop the session and log in once more. The request was
+# refused before it was acted on, so sending it again is safe.
+sub _session_lost {
+    my ($self, $code) = @_;
+    return ($code == 401 || $code == 302) ? 1 : 0;
 }
 
 sub _auth_headers {
@@ -203,11 +291,13 @@ sub error_hint {
 
     return '' unless defined $code;
 
-    # 302 is not a redirect on this API. Dell documents it as "authorization
-    # error or timeout when the X-EMC-REST-CLIENT header field is missing or
-    # not set to true", which is also what a proxy stripping headers looks
-    # like.
-    return "\n  On Unity a 302 is an AUTHORIZATION error, not a redirect: the"
+    # 302 outside the login is not a redirect to follow. Dell documents it as
+    # "authorization error or timeout when the X-EMC-REST-CLIENT header field
+    # is missing or not set to true". The login follows the array's sign-in
+    # redirects itself, so a 302 that reaches here is a session the array
+    # will not accept, or a header stripped on the way.
+    return "\n  On Unity a 302 here is an AUTHORIZATION error: the session"
+         . " was refused even after logging in again, or the"
          . " 'X-EMC-REST-CLIENT: true' header did not arrive. Check for a"
          . " proxy between this node and the array."
         if $code == 302;

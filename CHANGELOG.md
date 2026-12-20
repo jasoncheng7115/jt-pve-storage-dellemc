@@ -7,6 +7,87 @@ Versioning: the patch number increments per release and runs to .99 before
 the minor number moves — 0.7.0, 0.7.1, … 0.7.99, then 0.8.0. Every 0.x
 release is a prerelease; 1.0.0 is the on-hardware test pass.
 
+## [0.8.36~beta1] - 2026-12-20
+
+Most of these were found by reading this code against Dell's and HPE's
+documentation while it was ported to another project; each one was reproduced
+here before it was fixed. The Unity login comes from issue #13.
+
+### Fixed
+- **A change could be sent to the array twice.** A request that failed with
+  HTTP 5xx, or timed out after it was sent, was sent again. On PowerVault ME
+  every command is a GET, so this applied to all of them, and `expand volume
+  size` adds to the volume: a resize whose answer was lost grew the volume
+  twice. With more than one `dell-portal`, a timed-out POST on PowerStore,
+  Unity or PowerFlex was also sent to the other controller. Now a request
+  that changes something is sent again only when the connection could not be
+  made at all. All four families.
+- **A RAM snapshot could delete another snapshot's RAM.** On PowerVault and
+  PowerFlex a long snapshot name is shortened to fit, so
+  `before-upgrade-to-version-8-1` and `...-8-2` share one RAM-state volume.
+  Taking the second one with `--vmstate 1` deleted the first one's RAM state as
+  a leftover; a rollback to the first then resumed the guest from the other
+  snapshot's memory. An existing RAM-state volume is no longer reused: the
+  snapshot is refused with a message that says how to check and clear it.
+  Existing volume names do not change.
+- **The temporary-clone cleanup could release a real disk.** It accepted any
+  name containing the clone marker, which on PowerVault and PowerFlex is `-t`:
+  every TPM disk, and every disk of a storage whose id starts with `t`. A
+  damaged record naming one of them was enough. The name must now be one the
+  plugin could have given a clone, and nothing else.
+- **TPM, EFI-enroll and fleecing volumes on PowerVault and PowerFlex.** A TPM
+  disk could not be deleted: the ownership check cut its name at `-t`.
+  `vm-<id>-efi-enroll` and the `vzdump --fleecing` volumes were created but
+  never read back, so they were not listed and could not be deleted.
+- **Two storages on one array shared a client.** The 0.7.91 fix kept the
+  storage id in the client cache key, but on PowerStore, PowerVault and Unity
+  most calls never passed it in, so two storages with the same username used
+  the first one's client and password. A password changed on only one of them
+  meant repeated failed logins, and an account lockout on the array.
+- **Unity: the login could not get past the array's CAS sign-in** (issue
+  #13, a Unity 480XT). The plugin logged in with an arbitrary GET and
+  refused every redirect, and the array answered with a redirect to
+  `/cas/login`. The login is now Dell's documented one,
+  `GET /api/types/loginSessionInfo`, and it follows the sign-in's redirects
+  with its cookies, as Dell's own client does, on the same address and
+  port only, for at most five steps. A 302 on a later request now means
+  the session was lost, and the plugin logs in again. This has not run
+  against an array yet.
+- **Unity: sessions were never given back.** The Unity client had no logout,
+  so every login's session stayed open until the array's idle timeout,
+  which is how the PowerVault session leak of 0.8.9 to 0.8.15 began. It now
+  logs out with `POST /api/types/loginSessionInfo/action/logout`. Not yet
+  run against an array.
+- **PowerVault: a new disk was mapped only to the node that created it**, in
+  the default per-node host mode, so a migrated guest arrived without its
+  disk. The check for "already mapped" counted this node's initiators for
+  every node's host.
+- **PowerVault: a mapping to a bare initiator could not be removed.** The
+  unmap added the host suffix to the initiator id.
+- **PowerVault: a refusal containing "already" counted as success** when this
+  node's initiators were added to a host. That is also how an array says an
+  initiator belongs to a different host. The host is now read back instead.
+- **PowerVault: a disk id taken by another node at the same moment failed the
+  allocation** instead of moving on to the next id, because the ME's refusal
+  does not say "already exists". The plugin now asks the array whether the
+  name exists.
+- Smaller: a WWN carrying a prefix such as `serial:` is no longer turned into a
+  WWID; a zero-padded name like `pve-ps1-0100-disk0` is no longer read as
+  `vm-100-disk-0`; an iSCSI port showing `N/A` instead of an address is
+  skipped; a size like `1.2.3GB` is refused; a "not JSON" message no longer
+  ends with a Perl file and line number.
+- **The test suite could write into the node's own state directory** when run
+  with a plain `prove` rather than `make`. Every test file now uses a
+  temporary directory, including for the cluster filesystem
+  (`/etc/pve/priv/storage`): the password file and the published host names
+  are written through one path that the tests redirect. None of this
+  project's tests had reached those writers, but nothing stopped one from
+  doing so, and a file written there reaches every node in the cluster.
+
+### Known
+- IPv6 iSCSI portals are not supported. An address without brackets cannot
+  be told apart from a port.
+
 ## [0.8.35~beta1] - 2026-11-27
 
 ### Fixed

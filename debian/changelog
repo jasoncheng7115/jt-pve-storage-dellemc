@@ -1,3 +1,28 @@
+jt-pve-storage-dellemc (0.8.36~beta1-1) unstable; urgency=medium
+
+  * BETA RELEASE. Not for production use.
+  * Fixed: a change could be sent twice after a 5xx or a timeout (every ME
+    command; any POST with several portals). Only a connection that could
+    not be made is retried now.
+  * Fixed: a RAM-state volume shared by two shortened snapshot names was
+    deleted as a leftover. It is no longer reused.
+  * Fixed: the temporary-clone gate accepted TPM disks and every disk of a
+    storage whose id starts with 't' on PowerVault and PowerFlex.
+  * Fixed: TPM, efi-enroll and fleece volumes on PowerVault and PowerFlex.
+  * Fixed: Unity could not log in through the array's CAS sign-in (issue
+    #13). It logs in at loginSessionInfo and follows same-address redirects.
+  * Fixed: Unity never logged out; sessions lived out the array's timeout.
+  * Tests: the cluster-filesystem directory is redirected like the state
+    directories, and a literal /etc/pve/priv path in the code fails t/11.
+  * Fixed: two storages on one array shared a client and a password.
+  * Fixed: PowerVault mapped a new disk only to the creating node; could not
+    unmap a bare initiator; read "already" as success when adding initiators;
+    failed an allocation that lost a race for a disk id.
+  * Fixed: WWN parsing, zero-padded names, placeholder port addresses, size
+    strings, a Perl location in an error, and tests writing node state.
+
+ -- Jason Cheng <jason@jason.tools>  Sun, 20 Dec 2026 22:00:00 +0800
+
 jt-pve-storage-dellemc (0.8.35~beta1-1) unstable; urgency=medium
 
   * BETA RELEASE. Not for production use.

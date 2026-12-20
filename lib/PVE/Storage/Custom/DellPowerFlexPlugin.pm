@@ -1910,15 +1910,26 @@ sub _check_prefix_collision {
 # family does not inherit BlockBase, so it carries its own copy of the four
 # helpers - deliberately duplicated rather than moved to a shared module the
 # BlockBase families would then reach into sideways.
+# Where the per-storage files in the cluster filesystem go. The variable is for
+# the test suite and nothing else: /etc/pve is the CLUSTER filesystem, so a
+# test that reached a writer here would have put a file on every node of the
+# cluster. A related project's test did exactly that, twice, before it was
+# caught (2026-12-10). Nothing in production sets it; t/11 fails on a literal
+# path that does not come through here.
+sub _priv_dir {
+    my $dir = $ENV{PVE_DELLEMC_PRIV_DIR};
+    return (defined $dir && length $dir) ? $dir : '/etc/pve/priv/storage';
+}
+
 sub _password_file {
     my ($class, $storeid) = @_;
-    return "/etc/pve/priv/storage/${storeid}.pw";
+    return _priv_dir() . "/${storeid}.pw";
 }
 
 sub _set_password {
     my ($class, $storeid, $password) = @_;
 
-    mkdir '/etc/pve/priv/storage';
+    mkdir _priv_dir();
     PVE::Tools::file_set_contents($class->_password_file($storeid),
         "$password\n", 0600, 1);
 

@@ -193,6 +193,15 @@ use constant AWAIT_OBJECT_TIMEOUT => 30;
 sub _api {
     my ($class, $scfg, %opts) = @_;
 
+    # Every _array_* call reaches here WITHOUT a storeid: BlockBase does not
+    # pass one. Keyed on '', two storages on one array with one username
+    # shared a client - and with it the first one's password and name - which
+    # is the defect 0.7.91 fixed in the key and never reached the callers.
+    # The entry point that brought us here has set CURRENT_STOREID; it is the
+    # same fallback _password already uses.
+    $opts{storeid} = $PVE::Storage::Custom::DellEMC::Common::BlockBase::CURRENT_STOREID
+        unless defined $opts{storeid} && length $opts{storeid};
+
     my $health = $opts{status} ? 1 : 0;
 
     # $scfg carries no storage id, so key on everything that actually

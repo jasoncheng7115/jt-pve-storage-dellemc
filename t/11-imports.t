@@ -17,6 +17,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 # The terminology guard below matches a literal Chinese term against file
 # content read through an encoding layer. Without this the literal is bytes,
 # the content is characters, and the match never fires — 152 assertions passed
@@ -630,6 +646,68 @@ for my $file (sort @files) {
         is_deeply(\@bad, [], "$file uses the terms this project decided on")
             or diag("  " . join("\n  ", @bad));
     }
+}
+
+# ---------------------------------------------------------------------------
+# Every test file keeps itself out of the node's own state
+#
+# The Makefile sets PVE_DELLEMC_STATE_DIR, _RUN_DIR and _PRIV_DIR, and a bare
+# 'prove -Ilib t/' does not: it wrote a fake WWID record for a storage called
+# 't1' into /var/lib/pve-storage-dellemc on the development node, where an
+# installed plugin reads it (lesson 67, the path that fix did not cover). So
+# each file sets both itself, in a BEGIN block that runs before any project
+# module is loaded.
+# ---------------------------------------------------------------------------
+
+{
+    my @tests = sort glob('t/*.t');
+    ok(scalar(@tests) > 10, 'the test files were found') or diag('none in t/');
+
+    for my $file (@tests) {
+        open(my $fh, '<', $file) or do { fail("$file is readable"); next };
+        my $text = do { local $/; <$fh> };
+        close($fh);
+
+        # EVERY variable, each before the first project module. Taking the
+        # furthest one alone passed a file that set only some of them.
+        my $first_use = $text =~ /^use PVE::/m ? $-[0] : length($text);
+        my $all = 1;
+        for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+            my $at = index($text, $var);
+            $all = 0 unless $at >= 0 && $at < $first_use;
+        }
+
+        ok($all && $text =~ /^BEGIN\s*\{/m,
+            "$file points the state directories away from the node's own"
+          . " before it loads the plugin");
+    }
+}
+
+# ---------------------------------------------------------------------------
+# The cluster filesystem is reached through _priv_dir and nowhere else
+#
+# /etc/pve is replicated to every node. A path written out literally is one
+# PVE_DELLEMC_PRIV_DIR cannot redirect, so a test that reaches it writes into
+# the real cluster configuration. Message prose may name the path; a string
+# that BEGINS with it is a path the code uses.
+# ---------------------------------------------------------------------------
+
+{
+    my @hits;
+    for my $file (sort(glob('lib/PVE/Storage/Custom/*.pm'),
+                       glob('lib/PVE/Storage/Custom/DellEMC/*/*.pm'))) {
+        open(my $fh, '<', $file) or next;
+        my $in_helper = 0;
+        while (my $line = <$fh>) {
+            $in_helper = 1 if $line =~ /^sub _priv_dir \{/;
+            $in_helper = 0 if $in_helper && $line =~ /^\}/;
+            next if $in_helper || $line =~ /^\s*#/;
+            push @hits, "$file:$.: $line" if $line =~ m{['"]/etc/pve/priv};
+        }
+        close($fh);
+    }
+    ok(!@hits, 'no code path into /etc/pve/priv bypasses _priv_dir')
+        or diag(join('', @hits));
 }
 
 done_testing();

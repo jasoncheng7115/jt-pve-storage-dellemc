@@ -16,6 +16,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 use HTTP::Response;
 use HTTP::Headers;
@@ -310,7 +326,7 @@ ok(!$U->is_pve_managed_volume('pve-u480-not-a-real-name', 'u480'),
 {
     my ($api) = make_api();
     my $hint = $api->error_hint(302, {});
-    like($hint, qr/AUTHORIZATION error, not a redirect/,
+    like($hint, qr/AUTHORIZATION error/,
         'a 302 is explained as what it is on this API');
     like($hint, qr/X-EMC-REST-CLIENT/, '... and names the header that did not arrive');
 
@@ -323,7 +339,8 @@ ok(!$U->is_pve_managed_volume('pve-u480-not-a-real-name', 'u480'),
 {
     my ($api, $ua) = make_api();
     my $inner = $api->ua;
-    is($inner->max_redirect, 0, 'the user agent never follows a redirect')
+    is($inner->max_redirect, 0,
+        'the user agent never follows a redirect by itself (the login does, by hand)')
         if $inner && $inner->can('max_redirect');
 }
 

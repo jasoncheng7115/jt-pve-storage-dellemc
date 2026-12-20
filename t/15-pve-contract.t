@@ -12,6 +12,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 
 BEGIN {
@@ -604,6 +620,28 @@ my %BASE_DEFAULT_IS_RIGHT = (
             like($b->log_prefix, qr/dell-b/,
                 "$plugin: and the second one names ITSELF in its messages,"
               . " not the storage that happened to ask first");
+        }
+
+        # The test above passes the storeid. BlockBase's _array_* calls do
+        # not, so that is not the path that runs: every one of them reached
+        # _api with no storeid, keyed the cache on '', and two storages on
+        # one array shared one client and one password (0.8.36). The storeid
+        # an entry point set has to be enough.
+        next if $plugin =~ /PowerFlex/;   # not a BlockBase subclass; passes it
+        my ($c, $d);
+        {
+            local $PVE::Storage::Custom::DellEMC::Common::BlockBase::CURRENT_STOREID = 'dell-c';
+            $c = eval { $plugin->_api($scfg) };
+        }
+        {
+            local $PVE::Storage::Custom::DellEMC::Common::BlockBase::CURRENT_STOREID = 'dell-d';
+            $d = eval { $plugin->_api($scfg) };
+        }
+      SKIP: {
+            skip "$plugin: no client could be built here", 2 unless $c && $d;
+            isnt($c, $d, "$plugin: the storeid an entry point set keeps two"
+                       . " storages' clients apart, without being passed");
+            like($d->log_prefix, qr/dell-d/, "$plugin: ... and names the right one");
         }
     }
 }

@@ -12,6 +12,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 use HTTP::Response;
 use HTTP::Headers;
@@ -174,6 +190,8 @@ is($API->wwn_to_wwid('0x68ccf09800a1b2c3d4e5f60718293a4b'),
 is($API->wwn_to_wwid('naa.68:cc:f0:98:00:a1:b2:c3:d4:e5:f6:07:18:29:3a:4b'),
     '368ccf09800a1b2c3d4e5f60718293a4b', 'colon form');
 is($API->wwn_to_wwid('short'), undef, 'a too-short WWN yields nothing');
+is($API->wwn_to_wwid('serial:600c0ff0001234560000000000000001'), undef,
+    'a value carrying anything but hex and separators is not a WWID - the hex in it is not the device');
 is($API->wwn_to_wwid(''), undef, 'empty WWN');
 is($API->wwn_to_wwid(undef), undef, 'undef WWN');
 

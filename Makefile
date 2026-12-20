@@ -5,7 +5,7 @@ SHELL := /bin/bash
 # the minor number moves — 0.7.0, 0.7.1, ... 0.7.99, then 0.8.0. Keep this in
 # step with debian/changelog; the release workflow refuses to publish when
 # the git tag and debian/changelog disagree.
-VERSION = 0.8.35~beta1
+VERSION = 0.8.36~beta1
 
 DESTDIR =
 PREFIX   = /usr
@@ -114,6 +114,7 @@ critic:
 TEST_STATE_DIR := $(CURDIR)/.test-state
 export PVE_DELLEMC_STATE_DIR = $(TEST_STATE_DIR)/lib
 export PVE_DELLEMC_RUN_DIR   = $(TEST_STATE_DIR)/run
+export PVE_DELLEMC_PRIV_DIR  = $(TEST_STATE_DIR)/priv
 
 unit:
 	@rm -rf $(TEST_STATE_DIR)

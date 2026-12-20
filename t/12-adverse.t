@@ -16,6 +16,22 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 use IO::Socket::INET;
 use POSIX ();
@@ -503,23 +519,26 @@ sub unity_on {
     # 200 with HTML: a proxy or captive portal answered instead of the array.
     my ($port, $pid) = start_server('html');
     SKIP: {
-        skip 'could not start a local server', 2 unless $port;
+        skip 'could not start a local server', 3 unless $port;
 
         my $api = unity_on("127.0.0.1:$port");
         my $ok = eval { $api->pool_list(); 1 };
 
         ok(!$ok, 'Unity: HTML instead of JSON is a failure');
-        like($@, qr/not JSON|Authentication portal/i,
+        my $err = $@;
+        like($err, qr/not JSON|Authentication portal/i,
             '... quoting enough of the body to identify the intercept');
+        unlike($err, qr/ line \d+\./,
+            '... and naming no Perl file and line: that is ours, not the'
+          . ' array\'s, and in a task log it reads as a crash');
     }
     stop_server($pid);
 }
 
 {
-    # A REAL 302 over a REAL socket. The client must not follow it - the
-    # Location points at a host nobody chose, and following would carry the
-    # Authorization header there - and the error must name the cause (the
-    # REST-client header) rather than the symptom.
+    # A REAL 302 over a REAL socket, to ANOTHER address. The client must not
+    # follow it - following would carry the Authorization header to a host
+    # nobody chose - and the error must say why it stopped.
     my ($port, $pid) = start_server('redirect');
     SKIP: {
         skip 'could not start a local server', 2 unless $port;
@@ -528,8 +547,8 @@ sub unity_on {
         my $ok = eval { $api->pool_list(); 1 };
 
         ok(!$ok, 'Unity: a redirect is refused, not followed');
-        like($@, qr/AUTHORIZATION error|X-EMC-REST-CLIENT/,
-            '... and explained as what it means on this API');
+        like($@, qr/not the management address.*not\s+followed/s,
+            '... and the error says it went elsewhere and was not followed');
     }
     stop_server($pid);
 }
@@ -557,6 +576,374 @@ sub unity_on {
             '... which is now the sticky current address');
     }
     stop_server($good_pid);
+}
+
+# ---------------------------------------------------------------------------
+# Unity behind CAS: the login is redirected, and must be followed (issue #13)
+#
+# A Unity 480XT answered the login with a 302 to /cas/login. Every working
+# Unity client follows that with a cookie jar. This server refuses what such
+# an array refuses: no REST-client header is a 302 to the sign-in page; the
+# sign-in needs the Basic credentials; the API needs the cookie the sign-in
+# set, and without it redirects again.
+# ---------------------------------------------------------------------------
+
+sub cas_server {
+    my (%o) = @_;
+    my $listener = IO::Socket::INET->new(LocalAddr => '127.0.0.1',
+        LocalPort => 0, Proto => 'tcp', Listen => 16, ReuseAddr => 1) or return;
+    my $port = $listener->sockport;
+    pipe(my $r, my $w) or return;
+    my $pid = fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        close($r);
+        $w->autoflush(1);
+        $SIG{ALRM} = sub { POSIX::_exit(0) };
+        alarm(60);
+        my $good = 'Basic ' . MIME::Base64::encode_base64('admin:secret', '');
+        my $live = 0;   # cookies issued; 'expire' forgets them once
+        while (my $client = $listener->accept()) {
+            $client->autoflush(1);
+            my $line = <$client> // '';
+            my %h;
+            while (my $l = <$client>) {
+                last if $l =~ /^\r?\n$/;
+                $h{lc $1} = $2 if $l =~ /^([^:]+):\s*(.*?)\r?\n\z/;
+            }
+            my ($method, $path) = $line =~ m{^(\S+) (\S+)};
+            print $w "$path\n";
+            my $redirect = sub {
+                "HTTP/1.0 302 Found\r\nLocation: $_[0]\r\nContent-Length: 0\r\n\r\n";
+            };
+            my $cookie_ok = ($h{cookie} // '') =~ /mod_sec_emc=ok/ && $live;
+            my $out;
+            if ($o{loop}) {
+                $out = $redirect->("/cas/login?service=x&n=" . int(rand(1e6)));
+            } elsif ($path =~ m{^/cas/login}) {
+                if (($h{authorization} // '') eq $good) {
+                    $live = 1;
+                    my ($svc) = $path =~ /service=([^&]+)/;
+                    $out = "HTTP/1.0 302 Found\r\n"
+                         . "Set-Cookie: mod_sec_emc=ok; Path=/\r\n"
+                         . "Location: $svc?ticket=ST-SECRET-TICKET\r\n"
+                         . "Content-Length: 0\r\n\r\n";
+                } else {
+                    $out = "HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+                }
+            } elsif (($h{'x-emc-rest-client'} // '') ne 'true' || !$cookie_ok) {
+                $out = $redirect->("/cas/login?service=$path");
+            } elsif ($method eq 'POST'
+                     && $path eq '/api/types/loginSessionInfo/action/logout') {
+                # Like the array: a logout needs the session's cookie AND its
+                # CSRF token, or it ends nothing.
+                if (($h{'emc-csrf-token'} // '') eq 'cas-token') {
+                    $live = 0;
+                    print $w "LOGGED-OUT\n";
+                    $out = "HTTP/1.0 204 No Content\r\nContent-Length: 0\r\n\r\n";
+                } else {
+                    $out = "HTTP/1.0 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                }
+            } elsif ($path =~ m{^/api/types/loginSessionInfo}) {
+                my $b = '{"entries":[]}';
+                $out = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
+                     . "EMC-CSRF-TOKEN: cas-token\r\n"
+                     . "Content-Length: " . length($b) . "\r\n\r\n$b";
+            } else {
+                if ($o{expire} && $path =~ m{^/api/types/pool}) {
+                    $o{expire} = 0;
+                    $live = 0;   # the session ages out once, here
+                    $out = $redirect->("/cas/login?service=$path");
+                } else {
+                    my $b = '{"entries":[{"content":{"id":"pool_1","name":"A",'
+                          . '"sizeTotal":1000,"sizeFree":400}}]}';
+                    $out = "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n"
+                         . "Content-Length: " . length($b) . "\r\n\r\n$b";
+                }
+            }
+            print $client $out;
+            close($client);
+        }
+        POSIX::_exit(0);
+    }
+    close($w);
+    close($listener);
+    return { port => $port, pid => $pid, pipe => $r };
+}
+
+require MIME::Base64;
+
+{
+    my $srv = cas_server();
+    SKIP: {
+        skip 'could not start a local server', 5 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}");
+        my $pools = eval { $api->pool_list() };
+        my $err = $@;
+        my $seen = requests_seen($srv);
+        ok($pools, 'Unity behind CAS: the login follows the sign-in and the'
+            . ' request arrives') or diag($err);
+        is($pools && $pools->[0]{name}, 'A', '... answered from the pool listing');
+        is($seen->[0], '/api/types/loginSessionInfo',
+            "... the login is Dell's documented one, loginSessionInfo");
+        ok((grep { m{^/cas/login} } @$seen), '... by way of the CAS sign-in');
+        is($api->{_session}{csrf}, 'cas-token',
+            '... and the CSRF token comes from the end of the sign-in');
+    }
+}
+
+{
+    # The session is given back, with what the array needs to know which.
+    my $srv = cas_server();
+    SKIP: {
+        skip 'could not start a local server', 2 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}");
+        my $pools = eval { $api->pool_list() };
+        $api->_logout();
+        my $seen = requests_seen($srv);
+        ok($pools, 'Unity: a working session first');
+        ok((grep { $_ eq 'LOGGED-OUT' } @$seen),
+            '... and a logout the array accepted ends it, cookie and CSRF token'
+          . ' included') or diag(join(' ', @$seen));
+    }
+}
+
+{
+    my $srv = cas_server(loop => 1);
+    SKIP: {
+        skip 'could not start a local server', 3 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}");
+        my $start = time();
+        my $ok = eval { $api->pool_list(); 1 };
+        my $err = $@;
+        my $seen = requests_seen($srv);
+        ok(!$ok && $err =~ /still being redirected after \d+ steps/,
+            'a sign-in that never ends is refused, not followed forever') or diag($err);
+        cmp_ok(scalar(@$seen), '<=', 7, '... after a bounded number of requests');
+        unlike($err, qr/ticket|n=\d/,
+            "... and the message carries no redirect query (a CAS ticket travels there)");
+    }
+}
+
+{
+    my $srv = cas_server(expire => 1);
+    SKIP: {
+        skip 'could not start a local server', 2 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}", retries => 2);
+        my $pools = eval { $api->pool_list() };
+        my $err = $@;
+        requests_seen($srv);
+        ok($pools, 'a 302 after the login is a lost session: logged in again'
+            . ' and the request answered') or diag($err);
+        is($pools && $pools->[0]{name}, 'A', '... with the real answer');
+    }
+}
+
+{
+    # The health client has ONE attempt. A refused session must still be
+    # dropped, or every later poll presents it again until session_ttl ends.
+    my $srv = cas_server(expire => 1);
+    SKIP: {
+        skip 'could not start a local server', 2 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}", retries => 1);
+        my $first = eval { $api->pool_list(); 1 };
+        my $second = eval { $api->pool_list() };
+        my $err = $@;
+        my $seen = requests_seen($srv);
+        ok(!$first, 'one attempt: the poll that met the lost session fails');
+        ok($second && (grep { $_ eq '/api/types/loginSessionInfo' } @$seen) == 2,
+            '... and the next poll logs in again instead of reusing it') or diag($err);
+    }
+}
+
+{
+    # Wrong password: the sign-in answers 401, and the message says credentials.
+    my $srv = cas_server();
+    SKIP: {
+        skip 'could not start a local server', 1 unless $srv;
+        my $api = unity_on("127.0.0.1:$srv->{port}", password => 'wrong');
+        my $ok = eval { $api->pool_list(); 1 };
+        my $err = $@;
+        requests_seen($srv);
+        ok(!$ok && $err =~ /401.*credentials/s,
+            'a refused sign-in is reported as the credentials') or diag($err);
+    }
+}
+
+# ---------------------------------------------------------------------------
+# A change is sent at most once after it has left this host
+#
+# Every ME command is a GET, 'expand volume size' among them, and the amount
+# is ADDED to the volume. A 5xx after the array carried it out, sent again,
+# grows the volume twice. A read timeout is the same case and is worse to
+# miss: LWP reports it as an internal 500, which the multi-address failover
+# read as "the array was never reached" and sent the change to the other
+# controller - a POST included. Only a connection that could not be made is
+# proof the request never went.
+# ---------------------------------------------------------------------------
+
+# Serves every connection with $respond->($request_line) and reports each
+# request line through a pipe. $respond returns the raw response, undef to
+# hold the connection open without answering, or [$response] to answer and
+# then stop listening, so the next connection is refused.
+sub counting_server {
+    my ($respond) = @_;
+
+    my $listener = IO::Socket::INET->new(
+        LocalAddr => '127.0.0.1', LocalPort => 0, Proto => 'tcp',
+        Listen => 16, ReuseAddr => 1,
+    ) or return;
+    my $port = $listener->sockport;
+    pipe(my $r, my $w) or return;
+
+    my $pid = fork();
+    return unless defined $pid;
+    if ($pid == 0) {
+        close($r);
+        $w->autoflush(1);
+        $SIG{ALRM} = sub { POSIX::_exit(0) };
+        alarm(60);
+        while (my $client = $listener->accept()) {
+            $client->autoflush(1);
+            my $line = <$client> // '';
+            while (my $h = <$client>) { last if $h =~ /^\r?\n$/ }
+            $line =~ s/\r?\n\z//;
+            print $w "$line\n";
+            my $answer = $respond->($line);
+            my $then_exit = ref($answer) eq 'ARRAY';
+            $answer = $answer->[0] if $then_exit;
+            if (defined $answer) {
+                print $client $answer;
+            } else {
+                sleep 30;
+            }
+            close($client);
+            # Answer, then stop listening: the next connection is refused.
+            POSIX::_exit(0) if $then_exit;
+        }
+        POSIX::_exit(0);
+    }
+    close($w);
+    close($listener);
+    return { port => $port, pid => $pid, pipe => $r };
+}
+
+# Stops the server and returns every request line it saw.
+sub requests_seen {
+    my ($srv) = @_;
+    kill('KILL', $srv->{pid});
+    waitpid($srv->{pid}, 0);
+    my $fh = $srv->{pipe};
+    my @lines = <$fh>;
+    close($fh);
+    chomp @lines;
+    return \@lines;
+}
+
+sub json_reply {
+    my ($code, $body) = @_;
+    # DELL-EMC-TOKEN is what a PowerStore login reads; the ME ignores it.
+    return "HTTP/1.0 $code X\r\nContent-Type: application/json\r\n"
+         . "DELL-EMC-TOKEN: tok\r\n"
+         . "Content-Length: " . length($body) . "\r\n\r\n$body";
+}
+
+my $ME_LOGIN = json_reply(200, '{"status":[{"response":"abcdef0123456789abcdef0123456789",'
+    . '"response-type":"Success","return-code":1}]}');
+
+{
+    my $srv = counting_server(sub {
+        my ($line) = @_;
+        return $ME_LOGIN if $line =~ m{/api/login/};
+        return json_reply(500, '{}');
+    });
+
+    SKIP: {
+        skip 'cannot start a local server', 3 unless $srv;
+
+        my $api = $PV->new(
+            portal => "127.0.0.1:$srv->{port}", scheme => 'http',
+            username => 'u', password => 'p', storeid => 'me5',
+            type => 'dellpowervault', timeout => 3, retries => 3,
+            retry_delay => 0,
+        );
+
+        my $ok = eval {
+            $api->volume_expand('pve-me5-100-d0', 8 * 1024**3,
+                current_size => 4 * 1024**3);
+            1;
+        };
+        ok(!$ok, 'an ME expand answered with 5xx is reported as a failure');
+        eval { $api->_cmd(['show', 'pools']) };
+
+        my $seen = requests_seen($srv);
+        my @expand = grep { m{/expand/} } @$seen;
+        my @show   = grep { m{/show/} } @$seen;
+        is(scalar(@expand), 1,
+            'and the expand is sent exactly once: the amount is added, so a'
+          . ' second one grows the volume twice');
+        ok(scalar(@show) > 1, 'while a show, which changes nothing, is retried');
+    }
+}
+
+{
+    # Two controllers, both of which take the request and never answer.
+    my @srv = map { counting_server(sub {
+        my ($line) = @_;
+        return json_reply(200, '[]') if $line =~ /^GET /;
+        return undef;
+    }) } 1 .. 2;
+
+    SKIP: {
+        skip 'cannot start local servers', 2 unless $srv[0] && $srv[1];
+
+        my $api = powerstore_on(undef,
+            portal => "127.0.0.1:$srv[0]{port},127.0.0.1:$srv[1]{port}",
+            port => undef, timeout => 1, retries => 3, retry_delay => 0);
+
+        my $ok = eval { $api->volume_create('pve-ps1-100-disk0', 1024 * 1024); 1 };
+        my $err = $@;
+        ok(!$ok, 'a create that times out is reported as a failure');
+
+        my @posts = grep { /^POST/ } map { @{ requests_seen($_) } } @srv;
+        is(scalar(@posts), 1,
+            'and is not sent to the other controller: a read timeout means it'
+          . ' went, and may have been carried out')
+            or diag("POSTs seen: @posts\n$err");
+    }
+}
+
+{
+    # The first controller answers the login and then goes away, so the
+    # create meets a refused connection there. A change that could not be
+    # sent at all must still fail over to the second.
+    my $first = counting_server(sub { [json_reply(200, '[]')] });
+    my $dead_port = $first ? $first->{port} : undef;
+
+    my $srv = counting_server(sub {
+        my ($line) = @_;
+        return json_reply(201, '{"id":"v1"}') if $line =~ /^POST/;
+        return json_reply(200, '[]');
+    });
+
+    SKIP: {
+        skip 'cannot start local servers', 3 unless $srv && $dead_port;
+
+        my $api = powerstore_on(undef,
+            portal => "127.0.0.1:$dead_port,127.0.0.1:$srv->{port}",
+            port => undef, timeout => 2, retries => 3, retry_delay => 0);
+
+        my $ok = eval { $api->volume_create('pve-ps1-100-disk0', 1024 * 1024); 1 };
+        ok($ok, 'a create whose first address refuses the connection goes to'
+          . ' the second') or diag($@);
+
+        my @first = @{ requests_seen($first) };
+        is(scalar(grep { /^POST/ } @first), 0,
+            'the first controller never received it')
+            or diag("first saw: @first");
+        my @posts = grep { /^POST/ } @{ requests_seen($srv) };
+        is(scalar(@posts), 1, 'and the second received it once');
+    }
 }
 
 done_testing();

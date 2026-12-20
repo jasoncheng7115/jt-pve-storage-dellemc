@@ -171,6 +171,15 @@ use constant AWAIT_OBJECT_TIMEOUT => 30;
 sub _api {
     my ($class, $scfg, %opts) = @_;
 
+    # Every _array_* call reaches here WITHOUT a storeid: BlockBase does not
+    # pass one. Keyed on '', two storages on one array with one username
+    # shared a client - and with it the first one's password and name - which
+    # is the defect 0.7.91 fixed in the key and never reached the callers.
+    # The entry point that brought us here has set CURRENT_STOREID; it is the
+    # same fallback _password already uses.
+    $opts{storeid} = $PVE::Storage::Custom::DellEMC::Common::BlockBase::CURRENT_STOREID
+        unless defined $opts{storeid} && length $opts{storeid};
+
     my $health = $opts{status} ? 1 : 0;
 
     # Cache only in the process that loaded this module.
@@ -631,20 +640,35 @@ sub _array_unmap_from_host {
                  || $api->is_mapped_to_any($name,
                         $class->_mapping_identities($scfg, $host), %opts);
 
-    return $api->volume_unmap($name, $host, %opts);
+    # A bare initiator mapping is unmapped as an initiator, with no host
+    # suffix: _array_mapped_hosts hands back the initiator id for such a row.
+    my $initiator = grep { $_->{initiator} && $_->{host} eq $host }
+        @{ $api->volume_mappings($name, %opts) };
+
+    return $api->volume_unmap($name, $host, %opts,
+        ($initiator ? (initiator => 1) : ()));
 }
 
 # A mapping row on this family names an initiator, not a host: 'show maps'
 # has no host-name column. So the question "is this volume mapped to this
 # node" is answered by looking for the host name OR any of this node's own
 # initiator ids among the rows.
+#
+# THIS node's initiators, so only when the question is about this node's
+# host. _map_to_all_hosts asks it about every OTHER node's host too, and with
+# this node's initiators added unconditionally a volume mapped here read as
+# mapped everywhere: no other node was ever given it, and a migrated guest
+# arrived without its disk.
 sub _mapping_identities {
     my ($class, $scfg, $host) = @_;
 
     my @identities = ($host);
 
-    my $initiators = eval { $class->_initiator_ids($scfg) } // [];
-    push @identities, @$initiators;
+    my $mine = eval { $class->_host_name($scfg) };
+    if (defined $host && defined $mine && $host eq $mine) {
+        my $initiators = eval { $class->_initiator_ids($scfg) } // [];
+        push @identities, @$initiators;
+    }
 
     return \@identities;
 }

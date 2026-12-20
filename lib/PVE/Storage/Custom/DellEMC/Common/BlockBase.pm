@@ -227,15 +227,26 @@ sub advanced_family_properties { return () }
 # readable by the www-data group and travels to every node.
 # ---------------------------------------------------------------------------
 
+# Where the per-storage files in the cluster filesystem go. The variable is for
+# the test suite and nothing else: /etc/pve is the CLUSTER filesystem, so a
+# test that reached a writer here would have put a file on every node of the
+# cluster. A related project's test did exactly that, twice, before it was
+# caught (2026-12-10). Nothing in production sets it; t/11 fails on a literal
+# path that does not come through here.
+sub _priv_dir {
+    my $dir = $ENV{PVE_DELLEMC_PRIV_DIR};
+    return (defined $dir && length $dir) ? $dir : '/etc/pve/priv/storage';
+}
+
 sub _password_file {
     my ($class, $storeid) = @_;
-    return "/etc/pve/priv/storage/${storeid}.pw";
+    return _priv_dir() . "/${storeid}.pw";
 }
 
 sub _set_password {
     my ($class, $storeid, $password) = @_;
 
-    mkdir '/etc/pve/priv/storage';
+    mkdir _priv_dir();
     PVE::Tools::file_set_contents($class->_password_file($storeid),
         "$password\n", 0600, 1);
 
@@ -579,7 +590,7 @@ sub _published_host_file {
     $node //= eval { PVE::INotify::nodename() } // 'unknown';
     $node =~ s/[^A-Za-z0-9._-]/_/g;
 
-    return '/etc/pve/priv/storage/dellemc-'
+    return _priv_dir() . '/dellemc-'
          . $WWID_STATE->safe_storeid($storeid) . "-host-$node";
 }
 
@@ -599,7 +610,7 @@ sub _publish_resolved_host {
         return 1 if $current eq $name;
     }
 
-    eval { File::Path::make_path('/etc/pve/priv/storage') };
+    eval { File::Path::make_path(_priv_dir()) };
     eval { PVE::Tools::file_set_contents($file, "$name\n") };
 
     return $@ ? 0 : 1;
@@ -611,7 +622,7 @@ sub _published_hosts {
 
     return [] unless defined $storeid && length $storeid;
 
-    my $pattern = '/etc/pve/priv/storage/dellemc-'
+    my $pattern = _priv_dir() . '/dellemc-'
                 . $WWID_STATE->safe_storeid($storeid) . '-host-*';
 
     my @names;
@@ -1600,12 +1611,37 @@ sub alloc_image {
         $pve_volname = "vm-${vmid}-disk-${diskid}";
     }
 
-    # A state or cloud-init volume left behind by a failed attempt is
-    # reclaimable: PVE dictates its name, which is derived from the snapshot,
-    # so it cannot belong to anything else and cannot be moved out of the way.
+    # A cloud-init, efi-enroll or fleecing volume left behind by a failed
+    # attempt is reclaimable: PVE dictates its name, one name per VM (and per
+    # fleecing slot), so it cannot belong to anything else and cannot be
+    # moved out of the way.
+    #
+    # A RAM-state volume is NOT. Its array name carries the snapshot name,
+    # shortened to fit where the array's limit is tight (32 bytes on an ME),
+    # so two snapshots of one VM can share it: 'before-upgrade-to-version-8-1'
+    # and '...-8-2' both become 'pve-me1-100-st-before-upgrade-to'. The
+    # existing volume is then the RAM of the OTHER snapshot, and reclaiming it
+    # deleted that, leaving a rollback to resume the guest from somebody
+    # else's memory over its own disks. Nothing in the name alone can tell a
+    # leftover from a neighbour - the shortening also drops trailing
+    # separators, so even a short name can equal a longer one shortened - so
+    # the volume is left alone and the operator decides.
     my $dictated = ($name && $name =~ /^vm-\d+-(?:state-.+|cloudinit|efi-enroll|fleece-\d+)\z/) ? 1 : 0;
+    my ($state_vmid, $state_snap) = ($name // '') =~ /^vm-(\d+)-state-(.+)\z/;
+    my $state = defined($state_snap) ? 1 : 0;
 
-    if ($dictated && eval { $class->_array_get_volume($scfg, $array_name) }) {
+    if ($state && eval { $class->_array_get_volume($scfg, $array_name) }) {
+        die "Volume '$array_name' already exists on the array, and it is where"
+          . " the RAM state of snapshot '$state_snap' would go. It is not"
+          . " reused: on this array a long snapshot name is shortened, so it may"
+          . " hold the RAM state of ANOTHER snapshot of VM $state_vmid whose name"
+          . " shortens alike. Check the 'vmstate' lines of VM ${state_vmid}'s"
+          . " snapshots: if none of them names this volume it is a leftover and"
+          . " can be removed with 'pvesm free $storeid:$name'; otherwise use a"
+          . " shorter or different snapshot name.\n";
+    }
+
+    if ($dictated && !$state && eval { $class->_array_get_volume($scfg, $array_name) }) {
         warn "Reclaiming orphaned volume '$array_name' from a previous"
            . " failed attempt\n";
         eval { $class->_release_volume($scfg, $storeid, $array_name) };
@@ -1631,7 +1667,7 @@ sub alloc_image {
             last unless $@;
 
             $error = $@;
-            $taken = $error =~ /already exists|duplicate|conflict|409/i ? 1 : 0;
+            $taken = $class->_name_taken_after_refusal($scfg, $array_name, $error);
 
             die "Failed to create volume '$array_name': $error" unless $taken;
         }
@@ -1856,6 +1892,24 @@ sub _release_volume {
 
 # Map a volume to this node and, in per-node mode, to every other node of the
 # cluster that is registered on the array.
+# Was a create refused because the name is taken?
+#
+# The words are one signal, and only for the arrays whose refusal happens to
+# say so: an ME answers a name in use with something else again, and the
+# create then failed outright instead of moving to the next id - which is
+# exactly what parallel allocations need it to do. So the array is asked:
+# the check before the create said the name was free, and if it reports it
+# now, something took it. If even that question cannot be answered, the
+# answer is no, and the create's own error is what the caller reports.
+sub _name_taken_after_refusal {
+    my ($class, $scfg, $name, $error) = @_;
+
+    return 1 if ($error // '') =~ /already exists|already in use|duplicate|conflict|409/i;
+
+    my $now = eval { $class->_array_get_volume($scfg, $name) };
+    return ($now && !$@) ? 1 : 0;
+}
+
 sub _map_to_all_hosts {
     my ($class, $scfg, $storeid, $array_name) = @_;
 
@@ -2777,9 +2831,7 @@ sub _remove_temp_clone {
     # the snapshot-access path and it deletes an array volume either way. The
     # infix is what makes a temporary clone identifiable as one; a VM disk
     # shares the prefix and nothing else.
-    my $infix = $class->naming->temp_clone_infix;
-    unless (index($name, $class->naming->volume_prefix($storeid)) == 0
-            && index($name, $infix) > 0) {
+    unless ($class->naming->is_temp_clone_name($storeid, $name)) {
         warn "Refusing to remove '$name' as a temporary clone: the name is not"
            . " one this storage would have given to one.\n";
         return 0;
@@ -2839,8 +2891,9 @@ sub _release_snapshot_clones {
 
     my $removed = 0;
     for my $name (@$clones) {
-        # Ownership gate, as everywhere else.
-        next unless index($name, $class->naming->volume_prefix($storeid)) == 0;
+        # Ownership gate, as everywhere else - and a clone gate, because a
+        # record naming a real disk must not get that disk released.
+        next unless $class->naming->is_temp_clone_name($storeid, $name);
 
         unless (eval { $class->_array_get_volume($scfg, $name) }) {
             eval { $WWID_STATE->untrack_temp_clone($storeid, $name) };
@@ -2866,7 +2919,6 @@ sub _reap_temp_clones {
 
     my $removed = 0;
     my $prefix = $class->naming->volume_prefix($storeid);
-    my $infix  = $class->naming->temp_clone_infix;
 
     for my $name (@$stale) {
         # This runs unattended, in the background of a poll, and it deletes
@@ -2875,10 +2927,13 @@ sub _reap_temp_clones {
         # naming a real disk would be enough to delete it with nobody
         # watching.
         #
-        # A temporary clone is the only object whose name carries the temp
-        # clone infix. Requiring it means the worst a corrupt record can do is
-        # name something that is not there.
-        unless (index($name, $prefix) == 0 && index($name, $infix) > 0) {
+        # Carrying the temp clone infix is not enough: on PowerVault and
+        # PowerFlex the infix is '-t', which every TPM disk contains, and
+        # every disk of a storage whose id starts with 't'. The name has to
+        # be one encode_temp_clone_name could have produced from a volume of
+        # this storage, and nothing else; then the worst a corrupt record can
+        # do is name something that is not there.
+        unless ($class->naming->is_temp_clone_name($storeid, $name)) {
             warn "Ignoring temporary-clone record '$name': it is not a name"
                . " this storage would have given a temporary clone. Removing"
                . " the record; the object itself is left alone.\n"
@@ -3343,7 +3398,7 @@ sub clone_image {
         last unless $@;
 
         my $err = $@;
-        if ($attempt < 5 && $err =~ /already exists|duplicate|conflict|409/i) {
+        if ($attempt < 5 && $class->_name_taken_after_refusal($scfg, $target, $err)) {
             $diskid = $class->_find_free_diskid($scfg, $storeid, $vmid);
             $target_volname = "vm-${vmid}-disk-${diskid}";
             $target = $class->naming->encode_volume_name($storeid, $vmid, $diskid);

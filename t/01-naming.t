@@ -5,12 +5,29 @@
 use strict;
 use warnings;
 
+# Never the node's own state directories. The plugin keeps its WWID tracking
+# in /var/lib/pve-storage-dellemc, named after the storage, and the orphan
+# reaper reads those files to decide which devices belong to this node. The
+# Makefile points every target at a throwaway directory, but a bare
+# 'prove -Ilib t/' does not go through the Makefile - and on this node it had
+# already left a fake WWID record for a storage called 't1' behind (0.8.36).
+# So every test file does it for itself, before any project module loads.
+BEGIN {
+    for my $var (qw(PVE_DELLEMC_STATE_DIR PVE_DELLEMC_RUN_DIR PVE_DELLEMC_PRIV_DIR)) {
+        next if defined $ENV{$var} && length $ENV{$var};
+        require File::Temp;
+        $ENV{$var} = File::Temp::tempdir('pve-dellemc-test-XXXXXX',
+            TMPDIR => 1, CLEANUP => 1);
+    }
+}
+
 use Test::More;
 
 use PVE::Storage::Custom::DellEMC::Common::Naming;
 use PVE::Storage::Custom::DellEMC::PowerStore::Naming;
 use PVE::Storage::Custom::DellEMC::PowerVault::Naming;
 use PVE::Storage::Custom::DellEMC::PowerFlex::Naming;
+use PVE::Storage::Custom::DellEMC::Unity::Naming;
 my $N = 'PVE::Storage::Custom::DellEMC::Common::Naming';
 
 # A family subclass with wider limits, used to check that the limits really
@@ -420,10 +437,18 @@ ok(!$N->is_valid_snapshot_name('.leading-dot'), 'snapshot must start alphanumeri
 # that bites: `vzdump --fleecing` allocates one per disk on the fleecing
 # storage, so pointing that at a Dell storage would have gone wrong on a
 # backup rather than on a create.
+#
+# And it runs against EVERY family. It used to run against PowerStore only,
+# and PowerVault - whose decoder is its own, and which PowerFlex inherits -
+# never learned the two names 0.8.6 added: the volume was created, never
+# listed, and refused by the ownership gate when PVE deleted it (0.8.36).
 # ---------------------------------------------------------------------------
 
-{
-    my $PS = 'PVE::Storage::Custom::DellEMC::PowerStore::Naming';
+my @FAMILIES = map { "PVE::Storage::Custom::DellEMC::${_}::Naming" }
+    qw(PowerStore PowerVault PowerFlex Unity);
+
+for my $N (@FAMILIES) {
+    my ($family) = $N =~ /DellEMC::(\w+)::Naming/;
 
     for my $case (
         ['vm-100-cloudinit',      'cloudinit'],
@@ -431,20 +456,60 @@ ok(!$N->is_valid_snapshot_name('.leading-dot'), 'snapshot must start alphanumeri
         ['vm-100-efi-enroll',     'efienroll'],
         ['vm-100-fleece-0',       'fleece'],
         ['vm-100-fleece-3',       'fleece'],
+        ['vm-100-tpmstate0',      'tpmstate'],
+        ['vm-100-efidisk0',       'efidisk'],
+        ['vm-100-disk-0',         'disk'],
     ) {
         my ($volname, $type) = @$case;
 
-        my $array = eval { $PS->pve_volname_to_array('ps1', $volname) };
-        ok($array, "'$volname' has an array name") or next;
+        my $array = eval { $N->pve_volname_to_array('ps1', $volname) };
+        ok($array, "$family: '$volname' has an array name") or next;
 
-        my $decoded = $PS->decode_volume_name($array);
+        my $decoded = $N->decode_volume_name($array);
         is($decoded && $decoded->{type}, $type, "... decoded as '$type'");
 
-        is($PS->array_to_pve_volname($array), $volname,
+        is($N->array_to_pve_volname($array), $volname,
             "... and back to the name PVE gave, so list_images reports it");
 
-        ok($PS->is_pve_managed_volume($array, 'ps1'),
+        ok($N->is_pve_managed_volume($array, 'ps1'),
             "... and the ownership gate recognises it");
+    }
+}
+
+# ---------------------------------------------------------------------------
+# A real volume is never a temporary clone
+#
+# The temp-clone reaper deletes, unattended, whatever a record on disk names,
+# and its gate was "has our prefix and contains the infix". On PowerVault and
+# PowerFlex the infix is '-t', which a TPM disk contains ('pve-me5-100-t0'),
+# and so does every disk of a storage whose id starts with 't'
+# ('pve-tank-100-d0'). A corrupt record naming one of them released a real
+# disk. The same '-t' split the TPM disk in the OWNERSHIP gate, which then
+# refused to delete it at all.
+# ---------------------------------------------------------------------------
+
+for my $N (@FAMILIES) {
+    my ($family) = $N =~ /DellEMC::(\w+)::Naming/;
+
+    for my $store (qw(ps1 tank t1)) {
+        for my $volname (qw(vm-100-disk-0 vm-100-tpmstate0 vm-100-efidisk0
+                            vm-100-cloudinit vm-100-efi-enroll vm-100-fleece-0
+                            vm-100-state-test vm-100-state-t1)) {
+            my $array = $N->pve_volname_to_array($store, $volname);
+            ok(!$N->is_temp_clone_name($store, $array),
+                "$family/$store: '$array' is not a temporary clone");
+        }
+
+        for my $volname (qw(vm-100-disk-0 vm-100-tpmstate0 vm-100-efidisk0)) {
+            my $array = $N->pve_volname_to_array($store, $volname);
+            my $clone = $N->encode_temp_clone_name($array, 'k3x9a');
+            ok($N->is_temp_clone_name($store, $clone),
+                "$family/$store: a clone of '$array' is one");
+            ok($N->is_pve_managed_volume($clone, $store),
+                "... and passes the ownership gate, so it can be cleaned up");
+            ok(!$N->is_temp_clone_name('other', $clone),
+                "... and is not another storage's");
+        }
     }
 }
 
@@ -515,6 +580,27 @@ ok(!$N->is_valid_snapshot_name('.leading-dot'), 'snapshot must start alphanumeri
         isnt($a, $b,
             'two clusters using the same storage id no longer collide');
     }
+}
+
+# ---------------------------------------------------------------------------
+# A zero-padded number is not the same name
+#
+# The encoders never write a leading zero. Decoded through '+ 0', a volume
+# somebody named 'pve-ps1-0100-disk0' became vm-100-disk-0: a second object
+# answering to a real disk's name, and passing the ownership gate as one.
+# ---------------------------------------------------------------------------
+
+for my $N (@FAMILIES) {
+    my ($family) = $N =~ /DellEMC::(\w+)::Naming/;
+    my $canon = $N->pve_volname_to_array('ps1', 'vm-100-disk-3');
+    (my $padded_vm   = $canon) =~ s/-100-/-0100-/;
+    (my $padded_disk = $canon) =~ s/3\z/03/;
+
+    ok($N->is_pve_managed_volume($canon, 'ps1'), "$family: '$canon' is ours");
+    ok(!$N->is_pve_managed_volume($padded_vm, 'ps1'),
+        "$family: '$padded_vm' is not - no encoder writes a padded vmid");
+    ok(!$N->is_pve_managed_volume($padded_disk, 'ps1'),
+        "$family: '$padded_disk' is not - nor a padded disk number");
 }
 
 done_testing();

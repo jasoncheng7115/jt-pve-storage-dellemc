@@ -271,7 +271,13 @@ sub _cmd {
 
     my $path = '/' . join('/', @escaped);
 
-    my $data = $self->get($path, undef, %opts);
+    # Every ME command is a GET, the ones that change the array included, so
+    # the transport cannot tell them apart by method. Only 'show' is safe to
+    # send twice: 'expand volume size' is additive, and a second create, map
+    # or snapshot collides with the first one that the array did carry out.
+    my $read_only = (lc($tokens->[0] // '') eq 'show') ? 1 : 0;
+
+    my $data = $self->get($path, undef, %opts, once => ($read_only ? 0 : 1));
     my $status = $self->_status_of($data);
 
     if (!$self->_status_ok($status)) {
@@ -479,7 +485,9 @@ sub _parse_size_string {
     return undef unless defined $value;
     return $value + 0 if $value =~ /^\d+$/;
 
-    return undef unless $value =~ /^\s*([\d.]+)\s*([KMGTP]?)(i?)B\s*$/i;
+    # One number, at most one decimal point: '1.2.3GB' is not a size, and
+    # Perl would read it as 1.2 with a warning rather than refuse it.
+    return undef unless $value =~ /^\s*(\d+(?:\.\d+)?)\s*([KMGTP]?)(i?)B\s*\z/i;
 
     my ($number, $unit, $binary) = ($1, uc($2), $3);
 
@@ -659,9 +667,12 @@ sub wwn_to_wwid {
     my $naa = lc($wwn);
     $naa =~ s/^naa\.//;
     $naa =~ s/^0x//;
-    $naa =~ s/[^0-9a-f]//g;
+    # Separators only. Deleting every non-hex character turned anything
+    # that happened to contain hex digits - 'serial:00c0ff...' - into a WWID,
+    # and a WWID is what this plugin flushes, removes and claims devices by.
+    $naa =~ s/[\s:.\-]//g;
 
-    return undef unless length($naa) >= 16;
+    return undef unless $naa =~ /^[0-9a-f]{16,}\z/;
     # A WWID that already carries the NAA type prefix must not gain a second.
     return $naa if length($naa) == 33 && $naa =~ /^3/;
 
@@ -986,14 +997,28 @@ sub host_add_initiators {
 
     return 1 unless ref($initiators) eq 'ARRAY' && @$initiators;
 
-    # An initiator that is already a member is the state we wanted. This path
-    # runs on activation, so a refusal that means "it is already how you want
-    # it" must not turn a healthy storage into a failing one.
-    $self->_cmd(['add', 'host-members', 'initiators',
-                 join(',', @$initiators), $name],
-        %opts, tolerate => qr/already|is a member|duplicate/i);
+    # An initiator that is already a member is the state we wanted, and this
+    # path runs on activation, so that refusal must not fail the storage.
+    # But it is recognised by asking the array, never by the refusal's words:
+    # "already" is also how an array says an initiator already belongs to a
+    # DIFFERENT host, and the caller uses this call to prove a host is this
+    # node's before mapping volumes to it. Read as success, that is two nodes
+    # writing to one disk. So: refused, read the host back, and succeed only
+    # if every initiator is on it.
+    my $ok = eval {
+        $self->_cmd(['add', 'host-members', 'initiators',
+                     join(',', @$initiators), $name], %opts);
+        1;
+    };
+    return 1 if $ok;
+    my $err = $@;
 
-    return 1;
+    my $host = eval { $self->host_get_by_name($name, %opts) };
+    if ($host && !grep { !$self->host_has_initiator($host, $_) } @$initiators) {
+        return 1;
+    }
+
+    die $err;
 }
 
 # The identifier grammar 'map' and 'unmap' use, which is not the same as a
@@ -1164,11 +1189,17 @@ sub volume_mappings {
 
         next unless @names;
 
+        my $nickname = $self->_strip_map_suffix($row->{'nickname'}) // '';
         push @out, {
             host    => $names[0],   # the friendliest name available
             names   => \@names,     # everything this row could be matched by
             lun     => $row->{lun},
             access  => $row->{access},
+            # A row with no nickname is a mapping to a bare INITIATOR, and
+            # $names[0] is then its WWPN or IQN. Unmapping that with the
+            # host suffix asks about a host named after an initiator, which
+            # does not exist (rule 37). Say which kind it is.
+            initiator => (length($nickname) ? 0 : 1),
         };
     }
 
@@ -1307,8 +1338,8 @@ sub volume_unmap {
     # initiator that does not exist; with an EMPTY host it would become
     # 'unmap volume <volume>', which Dell documents as removing the DEFAULT
     # mapping — _cmd refuses an empty argument for exactly that reason.
-    $self->_cmd(['unmap', 'volume', 'initiator', $self->_host_arg($host),
-                 $volume], %opts);
+    my $target = $opts{initiator} ? $host : $self->_host_arg($host);
+    $self->_cmd(['unmap', 'volume', 'initiator', $target, $volume], %opts);
 
     return 1;
 }
@@ -1361,6 +1392,11 @@ sub iscsi_portals {
         my $ip = $port->{'ip-address'} // $port->{'primary-ip-address'};
         next unless defined $ip && length $ip;
         next if $ip =~ /^0\.0\.0\.0$/;
+        # A display placeholder - 'N/A', '-', 'none' - is not an address, and
+        # handed to iscsiadm it becomes a portal that can only time out.
+        # IPv4 only: an ME writes an IPv6 address without brackets, which
+        # this plugin's portal handling cannot yet tell from a port.
+        next unless $ip =~ /^\d{1,3}(?:\.\d{1,3}){3}\z/;
 
         # 'Target ID' is the node name for an iSCSI port.
         my $target = $port->{'target-id'} // $port->{'iqn'} // next;

@@ -76,13 +76,13 @@ perl -e 'use PVE::Storage;
   print join(", ", grep { /dell/ } sort keys %$p), "\n";'
 ```
 
-預期：`dellpowerflex, dellpowerstore, dellpowervault`
+預期：`dellpowerflex, dellpowerstore, dellpowervault, dellunity`
 
 ### 3.3 Schema 驗證
 
 ```bash
 pvesm add dellpowerstore t1
-# 預期：missing value for required option 'dell-username'
+# 預期：missing value for required option 'dell-portal'
 
 pvesm add dellpowervault t2 --dell-portal 1.2.3.4 --dell-username u \
     --dell-password p --pvault-tier-affinity bogus

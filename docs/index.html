@@ -175,7 +175,7 @@
     <div class="hero__glow"></div>
     <div class="hero__glow-left"></div>
     <div class="hero__content">
-        <div class="hero__badge">v0.8.35~beta1 <span class="hero__badge-sep"></span> MIT License</div>
+        <div class="hero__badge">v0.8.36~beta1 <span class="hero__badge-sep"></span> MIT License</div>
         <h1 class="hero__title">jt-pve-storage-dellemc</h1>
         <p class="hero__project-desc">
             <span class="lang-en">Dell EMC Storage Plugins for Proxmox VE</span>
@@ -1201,8 +1201,8 @@ DellPowerFlexPlugin                  <span class="comment"># no SCSI LUN, no mul
         <span class="lang-zh">驗證狀態</span>
     </h2>
     <p class="section-subtitle">
-        <span class="lang-en">3,524 unit tests run without an array or a device. What they cannot tell you is whether the endpoints exist, whether the field names are right, or whether a device ever appears &mdash; only an array can, and exactly one has.</span>
-        <span class="lang-zh">3,524 個單元測試不需要儲存伺服器或實體裝置即可執行。它們無法告訴你的是：端點是否存在、欄位名稱是否正確、裝置到底會不會出現 &mdash; 那只有儲存伺服器能回答，而目前只有一台回答過。</span>
+        <span class="lang-en">3,925 unit tests run without an array or a device. What they cannot tell you is whether the endpoints exist, whether the field names are right, or whether a device ever appears &mdash; only an array can, and exactly one has.</span>
+        <span class="lang-zh">3,925 個單元測試不需要儲存伺服器或實體裝置即可執行。它們無法告訴你的是：端點是否存在、欄位名稱是否正確、裝置到底會不會出現 &mdash; 那只有儲存伺服器能回答，而目前只有一台回答過。</span>
     </p>
 
     <h3>
@@ -1362,6 +1362,15 @@ DellPowerFlexPlugin                  <span class="comment"># no SCSI LUN, no mul
         <span class="lang-en">Changelog</span>
         <span class="lang-zh">變更紀錄</span>
     </h2>
+
+    <div class="changelog-entry">
+        <div class="changelog-version">v0.8.36~beta1</div>
+        <div class="changelog-date">2026-12-20</div>
+        <div class="changelog-summary">
+            <span class="lang-en">Data-safety fixes found by reading this code against Dell&rsquo;s and HPE&rsquo;s documentation during a port. A change is no longer sent to the array twice after a 5xx or a timeout: on PowerVault ME every command is a GET and a resize there is additive, so a lost answer grew the volume twice. A RAM snapshot no longer deletes another snapshot&rsquo;s RAM when two long names shorten alike on PowerVault and PowerFlex. The temporary-clone cleanup no longer accepts TPM disks or the disks of a storage whose id starts with &lsquo;t&rsquo;. TPM, efi-enroll and fleecing volumes work on PowerVault and PowerFlex. Two storages on one array no longer share a client and its password. Unity logs in through the array&rsquo;s CAS sign-in, following its redirects on the same address only (issue #13). Unity now logs out, instead of leaving every session to the array&rsquo;s timeout. PowerVault maps a new disk to every node again, can unmap a bare initiator, checks a host instead of trusting the word &ldquo;already&rdquo;, and moves to the next disk id when another node takes one. Plus smaller parsing fixes, and the test suite no longer writes into the node&rsquo;s state directory or the cluster filesystem.</span>
+            <span class="lang-zh">移植時對照 Dell 與 HPE 文件發現的資料安全修正。回 5xx 或逾時後，變更指令不會再送第二次：PowerVault ME 的每個指令都是 GET，擴充又是累加的，回應遺失會讓磁碟區被擴充兩次。在 PowerVault 和 PowerFlex 上，兩個過長的快照名稱截短後相同時，含記憶體的快照不會再刪掉另一個快照的記憶體。暫時複製的清理不再接受 TPM 磁碟，也不再接受 storage id 以 t 開頭的磁碟。TPM、efi-enroll 和 fleecing 磁碟區在 PowerVault 與 PowerFlex 上可以正常使用。同一台儲存伺服器上的兩個 storage 不再共用連線和密碼。Unity 能通過儲存伺服器的 CAS 登入頁，只在同一個位址上跟隨它的重新導向（issue #13）。Unity 現在會登出，不再讓每個工作階段都等儲存伺服器逾期。PowerVault 重新會把新磁碟對應到每個節點、能解除單一 initiator 的對應、改為讀回主機確認而不信任「already」這個字，並在磁碟編號被另一個節點拿走時改用下一個。另有幾項較小的解析修正，測試套件也不再寫進節點的狀態目錄或叢集檔案系統。</span>
+        </div>
+    </div>
 
     <div class="changelog-entry">
         <div class="changelog-version">v0.8.35~beta1</div>

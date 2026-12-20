@@ -88,13 +88,13 @@ perl -e 'use PVE::Storage;
   print join(", ", grep { /dell/ } sort keys %$p), "\n";'
 ```
 
-Expected: `dellpowerflex, dellpowerstore, dellpowervault`
+Expected: `dellpowerflex, dellpowerstore, dellpowervault, dellunity`
 
 ### 3.3 Schema validation
 
 ```bash
 pvesm add dellpowerstore t1
-# Expected: missing value for required option 'dell-username'
+# Expected: missing value for required option 'dell-portal'
 
 pvesm add dellpowervault t2 --dell-portal 1.2.3.4 --dell-username u \
     --dell-password p --pvault-tier-affinity bogus

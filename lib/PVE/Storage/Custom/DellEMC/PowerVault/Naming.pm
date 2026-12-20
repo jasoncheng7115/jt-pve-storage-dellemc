@@ -88,6 +88,13 @@ sub _RE_EFIDISK   { $_[0]->_re(qr/(\d+)-e(\d+)\z/) }
 sub _RE_TPMSTATE  { $_[0]->_re(qr/(\d+)-t(\d+)\z/) }
 sub _RE_STATE     { $_[0]->_re(qr/(\d+)-st-(.+)\z/) }
 sub _RE_VMCONF    { $_[0]->_re(qr/(\d+)-vc-(.+)\z/) }
+# Spelled out here although the parent's would resolve through this class's
+# _re: the decoder below is this family's own, and it is the decoder that had
+# forgotten them. The parent's encoders write these two names on this family
+# too, so a volume was created under a name nothing here could read back -
+# never listed, and refused by the ownership gate when it was deleted.
+sub _RE_EFIENROLL { $_[0]->_re(qr/(\d+)-efienroll\z/) }
+sub _RE_FLEECE    { $_[0]->_re(qr/(\d+)-fleece(\d+)\z/) }
 
 # A snapshot name is <volume>-s-<snapname>, and BOTH halves can contain the
 # separator, so neither a greedy nor a lazy match is right.
@@ -237,7 +244,7 @@ sub decode_volume_name {
 
     if ($name =~ $class->_RE_DISK) {
         my $vmid = _valid_vmid($2) or return undef;
-        return { storage => $1, vmid => $vmid, diskid => int($3), type => 'disk' };
+        return { storage => $1, vmid => $vmid, diskid => (PVE::Storage::Custom::DellEMC::Common::Naming::_valid_index($3) // return undef), type => 'disk' };
     }
     if ($name =~ $class->_RE_CLOUDINIT) {
         my $vmid = _valid_vmid($2) or return undef;
@@ -245,11 +252,19 @@ sub decode_volume_name {
     }
     if ($name =~ $class->_RE_EFIDISK) {
         my $vmid = _valid_vmid($2) or return undef;
-        return { storage => $1, vmid => $vmid, diskid => int($3), type => 'efidisk' };
+        return { storage => $1, vmid => $vmid, diskid => (PVE::Storage::Custom::DellEMC::Common::Naming::_valid_index($3) // return undef), type => 'efidisk' };
     }
     if ($name =~ $class->_RE_TPMSTATE) {
         my $vmid = _valid_vmid($2) or return undef;
-        return { storage => $1, vmid => $vmid, diskid => int($3), type => 'tpmstate' };
+        return { storage => $1, vmid => $vmid, diskid => (PVE::Storage::Custom::DellEMC::Common::Naming::_valid_index($3) // return undef), type => 'tpmstate' };
+    }
+    if ($name =~ $class->_RE_EFIENROLL) {
+        my $vmid = _valid_vmid($2) or return undef;
+        return { storage => $1, vmid => $vmid, type => 'efienroll' };
+    }
+    if ($name =~ $class->_RE_FLEECE) {
+        my $vmid = _valid_vmid($2) or return undef;
+        return { storage => $1, vmid => $vmid, diskid => (PVE::Storage::Custom::DellEMC::Common::Naming::_valid_index($3) // return undef), type => 'fleece' };
     }
     if ($name =~ $class->_RE_STATE) {
         my $vmid = _valid_vmid($2) or return undef;
@@ -304,6 +319,8 @@ sub array_to_pve_volname {
     return "vm-${vmid}-efidisk$d->{diskid}"  if $type eq 'efidisk';
     return "vm-${vmid}-tpmstate$d->{diskid}" if $type eq 'tpmstate';
     return "vm-${vmid}-state-$d->{snapname}" if $type eq 'state';
+    return "vm-${vmid}-efi-enroll"           if $type eq 'efienroll';
+    return "vm-${vmid}-fleece-$d->{diskid}"  if $type eq 'fleece';
 
     return undef;
 }

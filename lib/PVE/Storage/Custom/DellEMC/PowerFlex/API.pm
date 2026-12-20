@@ -141,6 +141,7 @@ sub _login_v4 {
     my $data = $self->_request('POST', '/rest/auth/login',
         { username => $self->{username}, password => $self->{password} },
         no_auth => 1,
+        once    => 0,   # a login changes nothing on the array
         headers => { 'Content-Type' => 'application/json' },
     );
 
@@ -443,7 +444,8 @@ sub volume_id_by_name {
 
     my $resp = $self->_request('POST',
         '/api/types/Volume/instances/action/queryIdByKey',
-        { name => $name }, %opts, raw => 1, allow_status => [404]);
+        { name => $name }, %opts, raw => 1, allow_status => [404],
+        once => 0);   # a lookup, whatever its method
 
     return undef if $resp->code == 404;
 
